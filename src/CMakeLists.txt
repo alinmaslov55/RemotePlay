@@ -1,7 +1,15 @@
 set(RP_INCLUDE_DIR "${PROJECT_SOURCE_DIR}/include")
 
 # 1. rp_core
-add_library(rp_core STATIC core/Version.cpp)
+add_library(
+    rp_core
+    STATIC
+        core/Config.cpp
+        core/Error.cpp
+        core/Ids.cpp
+        core/Logging.cpp
+        core/Version.cpp
+)
 add_library(RemotePlay::Core ALIAS rp_core)
 target_include_directories(rp_core PUBLIC "${RP_INCLUDE_DIR}")
 target_link_libraries(

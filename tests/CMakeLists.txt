@@ -1,4 +1,11 @@
-add_executable(rp_tests smoke_test.cpp)
+add_executable(
+    rp_tests
+    config_test.cpp
+    core_types_test.cpp
+    interfaces_test.cpp
+    logging_test.cpp
+    smoke_test.cpp
+)
 
 target_link_libraries(
     rp_tests
