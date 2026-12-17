@@ -1,0 +1,28 @@
+# Build & IDE outputs
+build/
+out/
+.vs/
+.vscode/
+.cache/
+vcpkg_installed/
+compile_commands.json
+
+# Binaries & debug symbols
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.obj
+*.o
+*.a
+*.so
+*.dylib
+*.msi
+*.msix
+
+# Logs & temporary files
+*.log
+*.tmp
+Testing/

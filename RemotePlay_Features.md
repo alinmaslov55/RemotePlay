@@ -2,8 +2,8 @@
 
 > **Baseline Architecture Reference:** [RemotePlay_Project_Architecture.md](RemotePlay_Project_Architecture.md)  
 > **Document Type:** Engineering Requirements Analysis & Feature Backlog  
-> **Project Status:** Greenfield (`0 / 54` features implemented — architecture defined, implementation not started)  
-> **Primary Platform:** Windows-first (C++20/23, Qt 6, Direct3D 11/12), cross-platform-ready interfaces for Linux & macOS
+> **Project Status:** Active (`1 / 54` features implemented — `FND-001` complete)  
+> **Primary Platform:** Windows-first (C++20/23, SDL3 + Dear ImGui, Direct3D 11/12, FFmpeg + Direct NVENC), cross-platform-ready interfaces for Linux & macOS
 
 ---
 
@@ -22,7 +22,7 @@ This section analyzes the core project goals from [RemotePlay_Project_Architectu
 In [RemotePlay_Project_Architecture.md](RemotePlay_Project_Architecture.md), Section 1 describes one application operating in two modes, whereas Sections 3 and 29 sketch two separate executables (`apps/host` and `apps/guest`). To satisfy the dual-mode requirement cleanly without sacrificing security isolation or performance:
 
 - **Single Unified Executable (`RemotePlay`):** Ships as one desktop application with a clean mode switcher (**Host Mode** / **Guest Mode**), shared settings, shared cryptographic device identity, and CLI launch flags (`--mode=host`, `--mode=guest`, `--headless-host`, `--profile=<name>` for local loopback testing).
-- **Strict Engine Isolation:** Inside the unified binary, `rp_host` and `rp_guest` engines remain strictly decoupled libraries with independent lifecycles. Host capture, input injection, and listening sockets are **completely inactive** while in Guest-only mode unless Host mode is explicitly armed.
+- **Strict Engine Isolation:** Inside the unified binary, `rp_protocol`, `rp_host`, and `rp_guest` remain strictly decoupled libraries (`rp_session` coordinates switching between them). Host capture, input injection, and listening sockets are **completely inactive** while in Guest-only mode unless Host mode is explicitly armed, and a future headless Host daemon can link `rp_host` without `SDL3`/`ImGui`.
 - **Privilege Separation for Windows Security:** A lightweight, optional Windows helper service (`RemotePlayService`) handles elevated operations required only in Host mode (UIPI/UAC `SendInput` injection into Administrator-elevated games and Virtual HID controller management) so the interactive GUI process never runs unnecessarily elevated.
 - **Separate Infrastructure Service:** The **Signaling Server** (`server/signaling`) remains a lightweight standalone network service (plus optional `coturn` TURN relay) for Internet device rendezvous and NAT traversal. Direct LAN connections require **zero external servers**.
 
@@ -47,7 +47,7 @@ Real-time game streaming fails if encoding stalls the Host GPU, adds perceptible
 
 #### Core Performance Mandates
 
-- **100% Zero-Copy GPU Video Path:** Frames never leave VRAM on the Host (Desktop Duplication texture → GPU CSC shader → Hardware Encoder) or on the Guest (Hardware Decoder texture → Direct3D/Vulkan SwapChain embedded in Qt 6 via native HWND/RHI). Zero `ReadPixels` / staging-texture readbacks on the hot path.
+- **100% Zero-Copy GPU Video Path:** Frames never leave VRAM on the Host (Desktop Duplication texture → GPU CSC shader → Hardware Encoder) or on the Guest (Hardware Decoder texture → Direct3D/Vulkan SwapChain rendered directly via SDL3 + Dear ImGui). Zero `ReadPixels` / staging-texture readbacks on the hot path.
 - **Minimal Host Game Impact:** Host CPU usage `< 5%` on a modern 8-core CPU; GPU encode uses dedicated hardware silicon (NVENC/VCN/QuickSync) rather than shading cores, with compute pre-processing kept under `0.5 ms`.
 - **Real-Time Concurrency Discipline:** Dedicated threads per stage elevated via Windows MMCSS (`AvSetMmThreadCharacteristicsW` — `"Games"` / `"Pro Audio"`), lock-free SPSC ring buffers between stages, and pre-allocated memory pools (zero heap allocations per video frame or input event).
 - **Transport Stack Decision (`libdatachannel` + Custom High-Bitrate SRTP/FEC vs. Stock `libwebrtc`):**
@@ -66,7 +66,7 @@ Real-time game streaming fails if encoding stalls the Host GPU, adds perceptible
 
 1. **Spatial Fidelity (1:1 Pixel Mapping):**
    - Native desktop resolution capture and rendering (`1080p`, `1440p`, `4K`, ultrawide) with full DPI awareness.
-   - Strict 1:1 pixel presentation without unintended bilinear downscaling or Qt compositor resampling; optional crisp integer scaling or Host Virtual Display matching when Guest aspect ratio differs.
+   - Strict 1:1 pixel presentation without unintended bilinear downscaling or OS compositor resampling; optional crisp integer scaling or Host Virtual Display matching when Guest aspect ratio differs.
 2. **Chromatic & Tonal Fidelity (No Subsampling or Banding):**
    - **Full YUV 4:4:4 / RGB Support:** Standard 4:2:0 chroma subsampling blurs red/blue UI text and fine HUD elements. True no-quality-loss streaming requires **4:4:4 chroma** end-to-end.
    - **10-Bit Color Depth & HDR10 Passthrough:** Full support for `10-bit` pipelines (`P010` / `Y410` / `R10G10B10A2_UNORM` / `R16G16B16A16_FLOAT`) and HDR10 (`BT.2020` + `ST.2084 PQ`) metadata passthrough from Host DXGI output through codec VUI/SEI headers to Guest DXGI swapchain.
@@ -75,8 +75,8 @@ Real-time game streaming fails if encoding stalls the Host GPU, adds perceptible
 
 | Quality Tier | Video Configuration | Audio Configuration | Typical Bitrate (1080p60 / 4K60) | Target Environment |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier 1: Bit-Exact Lossless** | Hardware Lossless (`QP=0`, YUV 4:4:4 / RGB via NVENC H.264/HEVC Lossless) | Lossless 24-bit / 48 kHz PCM or FLAC | `150–450 Mbps` / `600–1400+ Mbps` | 1GbE / 2.5GbE / 10GbE LAN, Fiber |
-| **Tier 2: Visually Lossless (Default High-Fidelity)** | HEVC RExt / AV1 **10-bit 4:4:4**, CQP low-QP (`QP 12–16`) or High-Bitrate VBR-HQ | Lossless PCM/FLAC or 512 kbps Fullband Opus | `40–100 Mbps` / `100–250 Mbps` | Gigabit LAN, Wi-Fi 6E/7, Fast WAN |
+| **Tier 1: Bit-Exact Lossless** | Hardware Lossless (`QP=0`, YUV 4:4:4 / RGB via NVENC H.264/HEVC Lossless) | Lossless 24-bit / 48 kHz Raw PCM | `150–450 Mbps` / `600–1400+ Mbps` | 1GbE / 2.5GbE / 10GbE LAN, Fiber |
+| **Tier 2: Visually Lossless (Default High-Fidelity)** | HEVC RExt / AV1 **10-bit 4:4:4**, CQP low-QP (`QP 12–16`) or High-Bitrate VBR-HQ | Lossless Raw PCM or 512 kbps Fullband Opus | `40–100 Mbps` / `100–250 Mbps` | Gigabit LAN, Wi-Fi 6E/7, Fast WAN |
 | **Tier 3: Constrained WAN High-Fidelity** | HEVC / AV1 10-bit (4:4:4 if HW decode available, else 4:2:0 10-bit), explicit quality floor | 256–512 kbps Fullband Opus (2.5–5 ms) | `15–50 Mbps` | Home Broadband / Mobile / TURN |
 
    - **No Silent Degradation Guarantee:** RemotePlay must **never** quietly drop resolution, chroma subsampling (4:4:4 → 4:2:0), or bitrate below the user's configured fidelity floor. If available bandwidth cannot sustain the selected tier, the system immediately surfaces a clear HUD/Host warning and only steps down if the user explicitly enabled automatic fallback.
@@ -84,7 +84,7 @@ Real-time game streaming fails if encoding stalls the Host GPU, adds perceptible
    - Adaptive **Forward Error Correction (FEC — Reed-Solomon / FlexFEC)** absorbs isolated packet loss with zero retransmission latency.
    - **Fast NACK** + **Reference Picture Invalidation (RPI)** / instantaneous IDR recovery ensures lost packets never cause multi-second visual corruption.
 5. **Audio & Input Losslessness:**
-   - **Audio:** Bit-exact WASAPI loopback & per-process capture (`48 kHz`, `24-bit` / `32-bit float`) with **Lossless PCM/FLAC** transport mode (only `~1.5–2.3 Mbps` stereo) plus 512 kbps fullband Opus (CELT, zero speech-filtering/DTX) for constrained WAN.
+   - **Audio:** Bit-exact WASAPI loopback & per-process capture (`48 kHz`, `24-bit` / `32-bit float`) with **Lossless Raw PCM** transport mode (`0 ms` codec delay, only `~1.5–2.3 Mbps` stereo) plus 512 kbps fullband Opus (`2.5 ms` frames, CELT, zero speech-filtering/DTX) for constrained WAN.
    - **Input:** Unaccelerated Raw Input (`WM_INPUT`) preserving exact mouse deltas at `1000+ Hz` (if coalesced on extreme polling rates, deltas are summed losslessly with zero sub-pixel drift), hardware scancode keyboard mapping (layout-agnostic), and full 16-bit gamepad axis/trigger precision plus bidirectional force-feedback rumble.
 
 ---
@@ -95,7 +95,7 @@ Real-time game streaming fails if encoding stalls the Host GPU, adds perceptible
 | :--- | :--- | :--- |
 | **GPU 4:4:4 / Lossless Hardware Asymmetry** | Not all GPUs support 4:4:4 hardware decode/encode (e.g., some AMD/Intel generations lack HEVC 4:4:4 HW decode). | `ENC-001`, `DEC-002`, `SES-001` perform runtime capability probing and negotiate the highest hardware-accelerated zero-copy profile supported by both peers, warning clearly before any fallback. |
 | **Windows UIPI Blocking Input to Elevated Games** | Non-elevated `SendInput` fails silently whenever an Administrator game or UAC prompt has focus. | `INP-003` pairs user-mode injection with an optional privilege-separated signed elevation helper / Windows Service. |
-| **Virtual Gamepad Driver Signing & Maintenance** | Legacy drivers (e.g., abandoned ViGEmBus) are deprecated; modern Windows VHF drivers require signing. | `INP-005` uses a clean `VirtualGamepad` interface targeting a modern Windows **VHF (Virtual HID Framework) / UMDF2** driver (test-signed in dev, attestation/WHQL-signed in `XPL-001`). |
+| **Virtual Gamepad Driver Compatibility & Signing** | Generic VHF/HID gamepads are ignored by XInput-only Windows games, and custom drivers require EV/WHQL signing. | `INP-005` uses a clean `IVirtualGamepad` interface supporting both an XInput-compatible virtual controller backend (for immediate 100% Windows game compatibility) and a modern Windows **VHF/UMDF2** driver path (signed in `XPL-001`). |
 | **Bit-Exact Lossless Exceeding Wi-Fi / WAN Capacity** | 4K60 bit-exact lossless can exceed 1 Gbps, causing severe packet drops if blindly enabled over Wi-Fi/WAN. | `SES-001`, `ENC-005`, `TEL-002` continuously measure link capacity/loss and enforce the explicit 3-tier Quality Policy with user-visible alerts. |
 | **Recursive Local Capture Loop in Dual-Mode App** | Connecting Guest to Host on the same machine without isolation creates an infinite mirror loop. | `FND-003` & `CAP-004` detect loopback/self-window capture and apply `WDA_EXCLUDEFROMCAPTURE` where appropriate, with dedicated `--profile` support for safe developer loopback testing. |
 
@@ -111,7 +111,7 @@ RemotePlay/
 ├── CMakePresets.json
 ├── vcpkg.json
 ├── apps/
-│   └── remoteplay/              # Unified dual-mode Qt 6 desktop app (Host + Guest)
+│   └── remoteplay/              # Unified dual-mode SDL3 + ImGui desktop app (Host + Guest)
 │       ├── main.cpp
 │       └── service/             # Optional elevated Windows Host helper service (UIPI/VHF)
 ├── include/remoteplay/
@@ -130,7 +130,7 @@ RemotePlay/
 │   ├── security/
 │   ├── session/
 │   ├── telemetry/
-│   ├── ui/                      # Unified Qt 6 views (Shell, Host, Guest, HUD, Settings)
+│   ├── ui/                      # Unified SDL3 + Dear ImGui views (Shell, Host, Guest, HUD, Settings)
 │   └── platform/
 │       ├── windows/             # DXGI, WGC, NVENC, AMF, QSV, D3D11/12, WASAPI, RawInput, SendInput, VHF
 │       ├── linux/               # Future: PipeWire, VA-API/NVENC, Vulkan, uinput
@@ -157,12 +157,12 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | **`CAP`** | Host Zero-Copy Screen Capture | DXGI Desktop Duplication, high-refresh/cursor tracking, HDR/4:4:4 GPU prep, WGC fallback |
 | **`ENC`** | Hardware Video Encoding | Encoder abstraction, NVENC (lossless/4:4:4), AMD AMF, Intel QSV, rate/quality guard |
 | **`DEC`** | Guest Decode & Rendering | Hardware zero-copy decoding, 4:4:4/10-bit/HDR10 decode, D3D11/12 flip renderer, 1:1/VRR |
-| **`AUD`** | Lossless & Low-Latency Audio | WASAPI loopback/per-app capture, Lossless PCM/FLAC & Opus, A/V sync renderer, surround/mic |
+| **`AUD`** | Lossless & Low-Latency Audio | WASAPI loopback/per-app capture, Lossless Raw PCM & Opus, A/V sync renderer, surround/mic |
 | **`NET`** | Networking & NAT Traversal | `libdatachannel` ICE/DTLS/SCTP, high-bitrate SRTP+FEC, DataChannels, LAN, Signaling, TURN |
 | **`INP`** | Input Protocol & Virtual HID | Binary protocol, Raw Input capture, `SendInput`/UIPI, Gamepad capture, VHF driver, co-op sync |
 | **`SEC`** | Security & Permissions | Ed25519 identity, pairing codes, Host approval, live permissions, emergency kill switch |
 | **`SES`** | Session & Multi-Guest Co-Op | Session state machine & negotiation, local co-op, 4-player fan-out, virtual display |
-| **`UIX`** | Unified Desktop UI & HUD | Qt 6 dual-mode shell, Host Control Center, Guest viewport, quality settings, telemetry HUD |
+| **`UIX`** | Unified Desktop UI & HUD | SDL3 + Dear ImGui dual-mode shell, Host Control Center, Guest viewport, quality settings, GPU HUD |
 | **`TEL`** | Telemetry & Quality Verification | Pipeline latency profiler, real-time alerts, automated bit-exact/PSNR/VMAF/latency suite |
 | **`XPL`** | Packaging & Cross-Platform | Windows MSIX/MSI & signing, Linux backend, macOS backend |
 
@@ -184,7 +184,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 
 | Codename | Feature Title | Mode | Phase | Priority | Dependencies | Status |
 | :---: | :--- | :---: | :---: | :---: | :--- | :---: |
-| `FND-001` | Project Scaffolding, CMake Build System & Dependency Management | Shared | Phase 0 | P0 | None | `Not Started` |
+| `FND-001` | Project Scaffolding, CMake Build System & Dependency Management | Shared | Phase 0 | P0 | None | `Done` |
 | `FND-002` | Shared Core Domain Models, Logging, Config & Platform Interfaces | Shared | Phase 0 | P0 | `FND-001` | `Not Started` |
 | `FND-003` | Unified Dual-Mode Application Runtime (Host & Guest Mode Engine) | Dual-Mode | Phase 0 | P0 | `FND-002` | `Not Started` |
 | `FND-004` | Lock-Free Real-Time Concurrency, Memory Pools & Thread Priority | Shared | Phase 0 | P0 | `FND-001` | `Not Started` |
@@ -203,7 +203,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `DEC-003` | Ultra-Low-Latency Direct3D 11/12 Flip-Model Zero-Copy Renderer | Guest | Phase 1 | P0 | `DEC-001` | `Not Started` |
 | `DEC-004` | 1:1 Pixel-Perfect Scaling, VRR/Tearing Present & Hardware Cursor Overlay | Guest | Phase 3 | P0 | `DEC-002`, `DEC-003` | `Not Started` |
 | `AUD-001` | Host WASAPI Loopback & Per-Process Low-Latency Audio Capture | Host | Phase 2 | P0 | `FND-002`, `FND-004` | `Not Started` |
-| `AUD-002` | Lossless PCM/FLAC & High-Bitrate Fullband Opus Audio Codec Engine | Shared | Phase 2 | P0 | `FND-002`, `FND-004` | `Not Started` |
+| `AUD-002` | Lossless Raw PCM & High-Bitrate Fullband Opus Audio Codec Engine | Shared | Phase 2 | P0 | `FND-002`, `FND-004` | `Not Started` |
 | `AUD-003` | Guest Ultra-Low-Latency WASAPI Audio Renderer & A/V Drift Sync | Guest | Phase 2 | P0 | `AUD-002`, `DEC-003`, `NET-002` | `Not Started` |
 | `AUD-004` | Surround Sound (5.1/7.1) & Optional Bidirectional Voice Channel | Dual-Mode | Phase 7 | P2 | `AUD-001`, `AUD-002`, `AUD-003`, `NET-002` | `Not Started` |
 | `NET-001` | ICE / DTLS / SRTP / SCTP Peer Connection Engine (`libdatachannel`) | Shared | Phase 1 | P0 | `FND-002`, `FND-004` | `Not Started` |
@@ -227,7 +227,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `SES-002` | Local Cooperative Gaming Mode (Host P1 + Guest P2 Virtual Slot Routing) | Host | Phase 4 | P0 | `SES-001`, `INP-004`, `INP-005`, `INP-006`, `SEC-004` | `Not Started` |
 | `SES-003` | Multi-Guest Session Architecture (Up to 4 Players) & Single-Encode Fan-Out | Host | Phase 7 | P1 | `SES-002`, `ENC-005`, `SEC-003` | `Not Started` |
 | `SES-004` | Host Virtual Display & Auto-Resolution/Refresh Matching | Host | Phase 7 | P2 | `CAP-002`, `SES-001` | `Not Started` |
-| `UIX-001` | Unified Qt 6 Application Shell, Host/Guest Mode Switcher & Tray | Dual-Mode | Phase 1 | P0 | `FND-003` | `Not Started` |
+| `UIX-001` | Unified SDL3 + Dear ImGui Shell, Host/Guest Mode Switcher & Tray | Dual-Mode | Phase 1 | P0 | `FND-003` | `Not Started` |
 | `UIX-002` | Host Control Center UI (Guests, Approvals, Live Permissions, Kill Switch) | Host | Phase 2 | P0 | `UIX-001`, `SES-001`, `SEC-004`, `SEC-005` | `Not Started` |
 | `UIX-003` | Guest Stream Viewport (Embedded DXGI Surface, Fullscreen & Input Grab) | Guest | Phase 1 | P0 | `UIX-001`, `SES-001`, `DEC-003` | `Not Started` |
 | `UIX-004` | Quality & Performance Settings Panel (Lossless/4:4:4/HDR/Audio Profiles) | Dual-Mode | Phase 3 | P1 | `UIX-001`, `SES-001`, `AUD-002`, `ENC-001` | `Not Started` |
@@ -288,7 +288,7 @@ flowchart TD
     ENC002 --> ENC005
 
     FND002 --> AUD001["AUD-001 WASAPI Capture"]
-    FND002 --> AUD002["AUD-002 Lossless PCM/FLAC & Opus"]
+    FND002 --> AUD002["AUD-002 Lossless PCM & Opus"]
     AUD002 --> AUD003["AUD-003 Guest Audio & A/V Sync"]
     DEC003 --> AUD003
     NET002 --> AUD003
@@ -318,7 +318,7 @@ flowchart TD
     ENC005 --> SES003
     SEC003 --> SES003
 
-    FND003 --> UIX001["UIX-001 Unified Qt 6 Shell"]
+    FND003 --> UIX001["UIX-001 Unified SDL3+ImGui Shell"]
     UIX001 --> UIX002["UIX-002 Host Control Center"]
     UIX001 --> UIX003["UIX-003 Guest Stream Viewport"]
     SES001 --> UIX003
@@ -352,14 +352,14 @@ flowchart TD
 ### Domain `FND` — Foundation & Unified Dual-Mode Architecture
 
 #### `FND-001` — Project Scaffolding, CMake Build System & Dependency Management
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Shared` | **Phase:** `Phase 0` | **Priority:** `P0`
 - **Dependencies:** `None`
 - **What Needs to Be Done:**
   - Create modular target-based `CMakeLists.txt` (CMake 3.25+) and `CMakePresets.json` (`windows-msvc-debug`, `windows-msvc-relwithdebinfo`, `windows-msvc-release-lto`, `windows-asan`).
-  - Author `vcpkg.json` manifest pinning exact dependencies: Qt 6, `libdatachannel`, Opus, FLAC, libsodium/OpenSSL, spdlog, GoogleTest, Google Benchmark, nlohmann-json (for config/signaling only — never hot-path input).
+  - Author `vcpkg.json` manifest pinning exact dependencies: `sdl3`, `imgui[sdl3-binding,dx11-binding,dx12-binding,docking-experimental]`, `ffmpeg[avcodec,nvcodec,qsv]` (default-features disabled), `libdatachannel`, `openssl`, `opus`, `spdlog`, `gtest`, `benchmark`, `nlohmann-json` (for config/signaling only — never hot-path input).
   - Configure strict compiler warnings (`/W4 /WX`, `-Wall -Wextra -Werror`), C++20/23 standard, Link-Time Optimization (IPO/LTO) for Release, and `.clang-format` / `.clang-tidy`.
-  - Establish clean directory hierarchy (`apps/remoteplay`, `include/remoteplay`, `src`, `server/signaling`, `drivers`, `tests`).
+  - Establish clean directory hierarchy (`apps/remoteplay`, `include/remoteplay`, `src`, `server/signaling`, `drivers`, `tests`) with decoupled `rp_core`, `rp_protocol`, `rp_security`, `rp_media`, `rp_network`, `rp_input`, `rp_host`, `rp_guest`, `rp_session`, and `rp_ui` targets.
 - **Requirements & Acceptance Criteria:**
   - Clean single-command configure & build via `cmake --preset windows-msvc-release-lto && cmake --build`.
   - Zero circular target dependencies between `rp_core`, `rp_media`, `rp_network`, `rp_input`, `rp_security`, `rp_session`, `rp_ui`.
@@ -395,7 +395,8 @@ flowchart TD
 - **Mode:** `Shared` | **Phase:** `Phase 0` | **Priority:** `P0`
 - **Dependencies:** `FND-001`
 - **What Needs to Be Done:**
-  - Implement bounded lock-free SPSC (Single-Producer Single-Consumer) ring buffers and MPSC command queues with cache-line padding (`alignas(64)`) to prevent false sharing.
+  - Implement bounded lock-free SPSC (Single-Producer Single-Consumer) ring buffers and MPSC command queues with cache-line padding (`alignas(64)`) for compressed network packets and discrete reliable events.
+  - Implement a **1-Slot Overwriting Mailbox (Latest-Frame-Wins triple-buffered GPU texture swap)** specifically for video **Capture → Encode** and **Decode → Render** handoffs so brief stalls immediately drop stale frames instead of queuing permanent input lag.
   - Implement fixed-block slab/arena memory pools for encoded bitstream packets, RTP buffers, audio frames, and input events.
   - Implement high-resolution monotonic clock utilities (`QueryPerformanceCounter` / `std::chrono::steady_clock`) and Windows MMCSS thread priority wrappers (`"Games"`, `"Pro Audio"`, `"DisplayPostProcessing"`).
   - Implement cooperative cancellation (`std::jthread` / `std::stop_token`) for clean pipeline shutdown.
@@ -424,7 +425,7 @@ flowchart TD
 - **Dependencies:** `FND-002`, `FND-004`
 - **What Needs to Be Done:**
   - Implement `DxgiDesktopDuplication` using `IDXGIOutput5::DuplicateOutput1` (supporting both SDR `BGRA8` and HDR `R16G16B16A16_FLOAT` / `R10G10B10A2_UNORM` surfaces).
-  - Create dedicated D3D11 device with `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` and multithread protection (`ID3D11Multithread`).
+  - Create a **single authoritative Host `GpuContext`** (`ID3D11Device` with `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` and `ID3D11Multithread`) bound to the exact `IDXGIAdapter` owning the captured monitor, shared directly across capture, GPU CSC, and hardware encoding without cross-device `IDXGIKeyedMutex` stalls.
   - Output captured GPU frames directly as shared/keyed `ID3D11Texture2D` references with QPC capture timestamps (`FrameTimestampUs`) and zero CPU staging copies.
 - **Requirements & Acceptance Criteria:**
   - Average capture latency `<= 1.5 ms` at `1080p60` and `4K60`; `0 bytes` copied to system RAM per frame.
@@ -453,6 +454,7 @@ flowchart TD
     - **YUV 4:4:4 10-bit Full-Range** (`Y410` / planar `YUV444P10` BT.709 & BT.2020 PQ) for HDR10 and banding-free SDR.
     - **NV12 / P010** only when negotiating Tier 3 fallback for legacy Guest decoders.
   - Read authoritative output color metadata via `IDXGIOutput6::GetDesc1` (`ColorSpace`, `MinLuminance`, `MaxLuminance`, `MaxFullFrameLuminance`) and attach exact `ColorSpaceInfo` to every frame.
+  - Support **Direct NVENC BGRA8 / ABGR10 Bypass**: when encoding on NVIDIA Turing+ GPUs at native resolution, pass `DXGI_FORMAT_B8G8R8A8_UNORM` / `R10G10B10A2_UNORM` directly to NVENC silicon (which performs hardware RGB→YUV 4:4:4 conversion internally at `0.0 ms` shader cost), falling back to the HLSL compute CSC pass for non-NVENC encoders, 4:2:0 fallback, or explicit scaling.
   - Support native-resolution pass-through (zero scaling shader pass when native 1:1 is active) and high-quality Lanczos/bicubic GPU scaling only when explicitly requested.
 - **Requirements & Acceptance Criteria:**
   - GPU compute conversion time `<= 0.5 ms` at `4K` on mid-range GPUs.
@@ -491,7 +493,7 @@ flowchart TD
 - **Mode:** `Host` | **Phase:** `Phase 1` | **Priority:** `P0`
 - **Dependencies:** `ENC-001`, `CAP-003`
 - **What Needs to Be Done:**
-  - Integrate NVENC SDK directly on D3D11/D3D12 textures (`nvEncRegisterResource` / `nvEncMapInputResource`) with zero CPU staging copies.
+  - Integrate NVENC SDK directly on the shared Host `GpuContext` D3D11/D3D12 textures (`nvEncRegisterResource` / `nvEncMapInputResource`, dynamically loaded `nvEncodeAPI64.dll`) with zero CPU staging copies and direct `BGRA8`/`ABGR10` input bypass when applicable.
   - Implement **Bit-Exact Lossless Mode** (`NV_ENC_TUNING_INFO_LOSSLESS`, `NV_ENC_PARAMS_RC_CONSTQP`, `QP=0`, YUV 4:4:4 H.264 Hi444PP / HEVC RExt lossless).
   - Implement **Visually Lossless Ultra-Low-Latency Mode** (`NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY`, `B=0`, single-frame VBV, HEVC 10-bit 4:4:4, AV1 10-bit, H.264 4:4:4).
   - Support instantaneous on-demand IDR insertion, intra-refresh, and Reference Picture Invalidation (RPI) for seamless packet-loss recovery.
@@ -544,7 +546,7 @@ flowchart TD
 - **Dependencies:** `FND-002`, `FND-004`, `ENC-001`
 - **What Needs to Be Done:**
   - Implement `IVideoDecoder` outputting GPU-resident textures (`ID3D11Texture2D` / `ID3D12Resource`) directly on the Guest display adapter.
-  - Implement zero-copy hardware decoders using D3D11 Video API (`ID3D11VideoDecoder`) and native **NVDEC** (required for NVIDIA 4:4:4 & lossless H.264/HEVC decode on Windows where standard DXVA/D3D11VA may lack 4:4:4 profiles).
+  - Implement zero-copy hardware decoders via **FFmpeg (`libavcodec` + `libavutil`)** backed by D3D11VA (`AV_PIX_FMT_D3D11`, initialized with the Guest's **single authoritative `ID3D11Device`** via `AVD3D11VADeviceContext` to avoid cross-device sync stalls) and **CUDA/NVDEC** (required for NVIDIA 4:4:4 & lossless H.264/HEVC decode on Windows where standard DXVA/D3D11VA may lack 4:4:4 profiles), outputting GPU textures with zero CPU copy.
   - Configure zero display-reordering delay (`max_num_reorder_frames = 0`, immediate frame emit as soon as decode finishes).
 - **Requirements & Acceptance Criteria:**
   - Decode latency `<= 2.0 ms` at `1080p60/120` and `<= 3.5 ms` at `4K60`.
@@ -569,7 +571,7 @@ flowchart TD
 - **What Needs to Be Done:**
   - Create a native Direct3D 11/12 renderer using `DXGI_SWAP_EFFECT_FLIP_DISCARD`, `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` (`SetMaximumFrameLatency(1)`), and `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`.
   - Write high-precision HLSL pixel/compute shaders converting decoded GPU textures (`YUV444`, `Y410`, `P010`, `NV12`) directly to swapchain RGB (`R8G8B8A8_UNORM` or `R10G10B10A2_UNORM` / `R16G16B16A16_FLOAT` for 10-bit/HDR) using exact stream color matrix & range.
-  - Embed the native DXGI swapchain cleanly inside the Qt 6 viewport without Qt QPainter/CPU compositing overhead.
+  - Drive the native DXGI swapchain directly inside the SDL3 window (`SDL_GetPointerProperty(..., SDL_PROP_WINDOW_WIN32_HWND_POINTER)`), rendering Dear ImGui overlays in the same D3D11/12 pass with zero extra compositor copies.
 - **Requirements & Acceptance Criteria:**
   - Presentation latency `<= 2.0 ms` from decode completion to flip submission.
   - Supports 10-bit SDR and HDR10 swapchain output with zero color banding.
@@ -602,19 +604,18 @@ flowchart TD
   - Audio capture latency `<= 5 ms`; zero glitches or crackling under 95% Host GPU load.
   - Recovers automatically within `< 300 ms` if Host switches headphones/speakers mid-session.
 
-#### `AUD-002` — Lossless PCM/FLAC & High-Bitrate Fullband Opus Audio Codec Engine
+#### `AUD-002` — Lossless Raw PCM & High-Bitrate Fullband Opus Audio Codec Engine
 - **Status:** `Not Started`
 - **Mode:** `Shared` | **Phase:** `Phase 2` | **Priority:** `P0`
 - **Dependencies:** `FND-002`, `FND-004`
 - **What Needs to Be Done:**
   - Implement pluggable `IAudioEncoder` / `IAudioDecoder` supporting:
-    - **Uncompressed Lossless PCM** (`24-bit` / `16-bit`, `48 kHz`, `2.5–5 ms` packets) — zero codec latency, bit-exact.
-    - **Lossless Low-Latency FLAC** (`48 kHz`, small block size `256–512` samples) — bit-exact at `~40–55%` lower bitrate.
+    - **Uncompressed Lossless PCM** (`24-bit` / `16-bit`, `48 kHz`, `2.5–5 ms` packets) — zero codec latency, bit-exact (`~1.5–2.3 Mbps` stereo).
     - **High-Bitrate Fullband Opus** (`256–512 kbps`, `OPUS_APPLICATION_AUDIO`, `2.5 ms` / `5 ms` frames, DTX disabled, in-band FEC enabled) for constrained WAN links.
   - Ensure bit-exact float/int conversion without unintended dither corruption or sample-rate resampling when endpoints match `48 kHz`.
 - **Requirements & Acceptance Criteria:**
-  - Lossless PCM and FLAC modes pass bit-exact round-trip equality (`0` sample difference) on 24-bit/48 kHz test streams.
-  - Codec processing time `< 0.5 ms` per audio frame.
+  - Lossless Raw PCM mode passes bit-exact round-trip equality (`0` sample difference) on 24-bit/48 kHz test streams with `0 ms` codec algorithmic delay.
+  - Opus codec processing time `< 0.5 ms` per audio frame.
 
 #### `AUD-003` — Guest Ultra-Low-Latency WASAPI Audio Renderer & A/V Drift Synchronization
 - **Status:** `Not Started`
@@ -632,7 +633,7 @@ flowchart TD
 - **Mode:** `Dual-Mode` | **Phase:** `Phase 7` | **Priority:** `P2`
 - **Dependencies:** `AUD-001`, `AUD-002`, `AUD-003`, `NET-002`
 - **What Needs to Be Done:**
-  - Support discrete 5.1 and 7.1 multi-channel capture, lossless PCM/FLAC & Opus multistream coding, and surround playback on Guest.
+  - Support discrete 5.1 and 7.1 multi-channel capture, lossless Raw PCM & Opus multistream coding, and surround playback on Guest.
   - Add optional bidirectional voice chat / Guest microphone passthrough (strictly gated by a dedicated Host permission) with optional push-to-talk and echo cancellation.
 - **Requirements & Acceptance Criteria:**
   - Discrete 5.1/7.1 channel mapping verified without LFE/center swap.
@@ -658,7 +659,8 @@ flowchart TD
 - **Mode:** `Shared` | **Phase:** `Phase 1` | **Priority:** `P0`
 - **Dependencies:** `NET-001`
 - **What Needs to Be Done:**
-  - Implement custom zero-copy RTP/SRTP packetization and depacketization for H.264, HEVC, AV1 (including 4:4:4/lossless large frames), and Lossless PCM/FLAC/Opus audio with MTU-aware pacing (`<= 1200–1400 bytes` per UDP datagram to avoid IP fragmentation).
+  - Implement custom zero-copy RTP/SRTP packetization and depacketization for H.264, HEVC, AV1 (including 4:4:4/lossless large frames), and Lossless Raw PCM / Opus audio (`<= 1200–1400 bytes` MTU per UDP datagram to avoid IP fragmentation).
+  - Add a **high-resolution Microsecond Packet Pacer** (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) spreading lossless frame bursts evenly across `~50–65%` of the frame interval (preempting video immediately whenever Input/Control/Rumble packets arrive) plus **DSCP / Windows QoS2** tagging (`EF` for Input/Audio, `AF41` for Video) to prevent router/Wi-Fi keyframe bufferbloat.
   - Implement adaptive **Reed-Solomon / FlexFEC** shard generation and recovery so isolated packet loss heals in zero RTT.
   - Implement **Fast NACK** selective retransmission (with strict latency deadline cutoff) and **RPI / PLI** signaling back to the Host encoder (`ENC-005`).
   - Include lightweight delay-gradient bandwidth estimation for telemetry and optional WAN adaptation without artificial browser bitrate caps.
@@ -687,7 +689,7 @@ flowchart TD
 - **Dependencies:** `NET-001`
 - **What Needs to Be Done:**
   - Implement local network Host discovery via mDNS (`_remoteplay._udp.local`) / UDP multicast broadcast displaying online Hosts in Guest UI automatically (no IP typing required).
-  - Implement lightweight TLS/DTLS direct LAN signaling handshake so Host and Guest on the same LAN can pair, authenticate, and establish full ICE/SRTP sessions with **zero Internet dependency**.
+  - Implement lightweight TLS/DTLS direct LAN signaling handshake with a **`ConnectionPolicy::LanDirectOnly` fast-path** (host ICE candidates only, skipping STUN/TURN gathering timeouts) so Host and Guest on the same LAN connect in `< 300 ms` with **zero Internet dependency**.
 - **Requirements & Acceptance Criteria:**
   - Guest discovers a LAN Host within `< 1.5 seconds` and reaches live video streaming in `< 2.5 seconds` completely offline from the Internet.
 
@@ -744,8 +746,8 @@ flowchart TD
 - **Mode:** `Guest` | **Phase:** `Phase 2` | **Priority:** `P0`
 - **Dependencies:** `INP-001`, `FND-004`
 - **What Needs to Be Done:**
-  - Capture raw hardware mouse deltas (`RIDEV_INPUTSINK` / `WM_INPUT`, `MOUSE_MOVE_RELATIVE`) directly at `1000–8000 Hz` bypassing Windows pointer ballistics/acceleration, with optional mouse confinement (`ClipCursor`) in gaming mode and absolute-coordinate mode for desktop work.
-  - Capture hardware keyboard **scancodes** (layout-independent so AZERTY/QWERTY/QWERTZ mismatches never break WASD) and intercept system shortcuts (`Alt+Tab`, `Win` key) when Guest viewport has exclusive input grab, reserving a configurable local escape chord (e.g., `Ctrl+Alt+Shift+G` to release grab / exit fullscreen).
+  - Capture raw hardware mouse deltas via **SDL3 Relative Mouse Mode** (`SDL_SetWindowRelativeMouseMode`, backed by Win32 `WM_INPUT` on Windows) at `1000–8000 Hz` bypassing pointer ballistics/acceleration, with **Automatic Relative/Absolute Mode Switching** driven by Host DXGI cursor visibility (`CAP-002`: absolute + local cursor when Host cursor is visible on desktop/menus; instant relative raw mouse-look when a game hides/captures the cursor).
+  - Capture hardware keyboard **SDL3 scancodes** (layout-independent so AZERTY/QWERTY/QWERTZ mismatches never break WASD) and intercept system shortcuts (`Alt+Tab`, `Win` key) when Guest viewport has exclusive keyboard grab (`SDL_SetWindowKeyboardGrab`), reserving a configurable local escape chord (e.g., `Ctrl+Alt+Shift+G` to release grab / exit fullscreen).
   - Implement lossless high-polling coalescing: if mouse reports exceed network dispatch cadence (e.g., `4000–8000 Hz`), accumulate exact `dx/dy` sums over `1 ms` windows so zero movement counts are ever lost.
 - **Requirements & Acceptance Criteria:**
   - Exact 1:1 mouse count fidelity (`sum(sent_dx) == sum(raw_dx)`) at `1000 Hz+` mouse polling with `< 0.5 ms` capture-to-send overhead.
@@ -757,8 +759,8 @@ flowchart TD
 - **Dependencies:** `INP-001`, `SEC-004`
 - **What Needs to Be Done:**
   - Implement `WindowsInputInjector` using `SendInput` with `KEYEVENTF_SCANCODE` (and `KEYEVENTF_EXTENDEDKEY`), `MOUSEEVENTF_MOVE` (raw relative deltas), `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` (absolute mode), side buttons (`XBUTTON1/2`), and fine wheel deltas.
-  - Gate **every single injected event** directly through `PermissionManager` (`SEC-004`) inside the Host engine (zero trust in Guest).
-  - Build optional privilege-separated Host helper service (`RemotePlayService`) communicating over an authenticated local named pipe so remote input still works cleanly inside Administrator-elevated games and UAC prompts (bypassing UIPI cleanly via authorized OS privilege).
+  - Gate **every single injected event** directly through `PermissionManager` (`SEC-004`) inside the Host engine (zero trust in Guest), with an optional **Foreground Game Window Guard** (restricting remote input injection to the active game window during co-op so remote input never leaks into Host desktop apps).
+  - Build optional privilege-separated Host helper service (`RemotePlayService`) communicating over a DACL-locked Windows Named Pipe (`SYSTEM` + authenticated interactive Host user SID + caller PID/signature verification) so remote input works cleanly inside Administrator-elevated games and UAC prompts.
 - **Requirements & Acceptance Criteria:**
   - End-to-end Host receive-to-OS-injection latency `< 0.5 ms`.
   - Works reliably in DirectInput/RawInput FPS games (mouse-look) as well as elevated game launchers when elevation helper is installed.
@@ -768,9 +770,9 @@ flowchart TD
 - **Mode:** `Guest` | **Phase:** `Phase 4` | **Priority:** `P0`
 - **Dependencies:** `INP-001`, `FND-004`
 - **What Needs to Be Done:**
-  - Implement low-latency gamepad polling (`<= 1–2 ms` cadence / event-driven HID) supporting Xbox (XInput / Windows.Gaming.Input), PlayStation DualSense/DualShock 4, Switch Pro, and generic SDL/HID gamepads with standardized button/axis mapping.
+  - Implement low-latency gamepad capture using **`SDL3` (`SDL_Gamepad` + HIDAPI)** supporting Xbox, PlayStation DualSense/DualShock 4, Switch Pro, and generic HID gamepads with community-maintained mappings and event-driven polling (`<= 1–2 ms`).
   - Preserve full 16-bit analog precision with zero unwanted deadzone distortion (pass raw deadzone-free values so the Host game controls deadzones accurately).
-  - Receive `GamepadRumble` feedback packets from the Host and drive local Guest controller vibration motors.
+  - Receive `GamepadRumble` feedback packets from the Host and drive local Guest controller motors (`SDL_RumbleGamepad` / `SDL_RumbleGamepadTriggers`).
 - **Requirements & Acceptance Criteria:**
   - Supports hot-plugging Guest controllers mid-session without reconnecting.
   - Full 16-bit stick/trigger fidelity and working rumble feedback with `< 2 ms` local capture overhead.
@@ -780,7 +782,7 @@ flowchart TD
 - **Mode:** `Host` | **Phase:** `Phase 4` | **Priority:** `P0`
 - **Dependencies:** `INP-001`, `SEC-004`
 - **What Needs to Be Done:**
-  - Implement `IVirtualGamepad` backend on Windows using Microsoft's modern **Virtual HID Framework (VHF)** via a UMDF2 user-mode driver (`drivers/windows/vhf_gamepad`), avoiding deprecated/abandoned drivers.
+  - Implement `IVirtualGamepad` backends on Windows: a pluggable XInput-compatible virtual controller backend (ensuring immediate 100% compatibility with XInput-only Steam/Windows games) alongside a modern **Virtual HID Framework (VHF)** UMDF2 driver path (`drivers/windows/vhf_gamepad`).
   - Emulate standard XInput-compatible / HID gamepads with full 16-bit axes, triggers, D-pad, guide button, and force-feedback/rumble output report forwarding back to the Guest.
   - Enforce `Permission::Gamepad` and clean virtual device unplugging immediately upon permission revocation, session end, or Host crash (via driver handle-close cleanup).
 - **Requirements & Acceptance Criteria:**
@@ -795,6 +797,7 @@ flowchart TD
   - Coordinate Host local input (`Player 1`) alongside Guest virtual devices (`Player 2..N`) so the Host never loses local control of keyboard, mouse, or physical controllers.
   - Track per-Guest active remote key/button/axis state tables on the Host; reconcile against Guest `InputStateSync` heartbeats every `250 ms` to immediately release any missed `KEY_UP` / `BUTTON_UP` events.
   - On disconnect, heartbeat timeout, permission revocation, or Emergency Kill Switch (`SEC-005`), deterministically emit `KeyUp` / `MouseButtonUp` and neutral gamepad axes/unplug for all remote-held inputs without disturbing Host's locally pressed keys.
+  - Implement **Crash-Safe OS State Watchdog**: bind virtual devices to kernel-lifetime handles and have `RemotePlayService` monitor the Host PID (`WaitForSingleObject`) so an unexpected Host crash releases all injected inputs and restores original display topology (`SES-004`) within `< 50 ms`.
 - **Requirements & Acceptance Criteria:**
   - Physically unplugging Guest network cable while holding `W + Shift + LeftClick + Gamepad RightTrigger` results in all remote inputs cleanly released on Host within `<= 2.0 seconds` (and `< 10 ms` on clean disconnect or kill switch).
 
@@ -911,15 +914,15 @@ flowchart TD
 
 ---
 
-### Domain `UIX` — Unified Qt 6 Desktop Application UI & In-Stream Overlays
+### Domain `UIX` — Unified SDL3 + Dear ImGui Desktop Application UI & In-Stream Overlays
 
-#### `UIX-001` — Unified Qt 6 Application Shell, Mode Switcher (Host / Guest) & System Tray Integration
+#### `UIX-001` — Unified SDL3 + Dear ImGui Shell, Mode Switcher (Host / Guest) & System Tray Integration
 - **Status:** `Not Started`
 - **Mode:** `Dual-Mode` | **Phase:** `Phase 1` | **Priority:** `P0`
 - **Dependencies:** `FND-003`
 - **What Needs to Be Done:**
-  - Build a clean, dark-mode-first Qt 6 desktop shell with top-level **Host Mode** / **Guest Mode** switcher, device identity header, settings drawer, and persistent system tray icon (for background Host readiness and instant tray Kill Switch / Disconnect).
-  - Ensure all UI operations run strictly off media/input threads via asynchronous event bridges so Qt event loop activity never adds frame jitter.
+  - Build a clean, dark-mode-first **SDL3 + Dear ImGui** desktop shell rendered directly on Direct3D 11/12 with top-level **Host Mode** / **Guest Mode** switcher, device identity header, settings drawer, and native Windows system tray icon (`Shell_NotifyIconW`) for background Host readiness and instant tray Kill Switch / Disconnect.
+  - Ensure all UI operations run strictly off capture/encode/input threads via lock-free state snapshots so UI rendering never adds frame jitter.
 - **Requirements & Acceptance Criteria:**
   - Cold startup time `< 1.0 second`; idle memory footprint `< 100 MB`.
   - Clear visual distinction between Host Mode and Guest Mode at all times.
@@ -940,7 +943,7 @@ flowchart TD
 - **Mode:** `Guest` | **Phase:** `Phase 1` | **Priority:** `P0`
 - **Dependencies:** `UIX-001`, `SES-001`, `DEC-003` *(integrates `DEC-004` & `INP-002` as completed)*
 - **What Needs to Be Done:**
-  - Build Guest connection view (LAN auto-discovered Hosts list + Pairing Code entry + Saved Trusted Hosts) and stream viewport embedding the native Direct3D 11/12 swapchain (`DEC-003`) directly with zero Qt frame copying.
+  - Build Guest connection view (LAN auto-discovered Hosts list + Pairing Code entry + Saved Trusted Hosts) and stream viewport presenting the native Direct3D 11/12 swapchain (`DEC-003`) directly in the SDL3 window with zero extra compositor copies.
   - Support Windowed, Borderless Fullscreen, and Exclusive Fullscreen modes, automatic cursor lock/unlock on focus, configurable hotkey hints (release mouse, toggle HUD, disconnect), and instant black-screen clearing on disconnect or `ViewScreen` revocation.
 - **Requirements & Acceptance Criteria:**
   - Zero extra compositor copies when presenting in Borderless/Exclusive Fullscreen; resizing window smoothly updates swapchain without crashing or dropping connection.
@@ -953,7 +956,7 @@ flowchart TD
   - Expose clear, power-user-friendly settings for:
     - **Video Quality Policy:** `Bit-Exact Lossless (4:4:4 QP=0)`, `Visually Lossless (4:4:4 10-bit)`, `Constrained High-Fidelity`, plus explicit toggle for *"Never silently degrade quality (warn only)"*.
     - **Display & Pipeline:** Target FPS (`Native / 60 / 120 / 144 / 240`), HDR10 passthrough, 1:1 pixel scaling, VRR/Tearing present, codec preference (`Auto / AV1 / HEVC / H.264`), FEC strength.
-    - **Audio:** `Lossless PCM`, `Lossless FLAC`, `High-Quality Opus (512 kbps)`, per-process game audio selection, exclusive mode.
+    - **Audio:** `Lossless Raw PCM (24-bit/48 kHz)`, `High-Quality Opus (512 kbps)`, per-process game audio selection, exclusive mode.
     - **Diagnostics Panel:** Live display of detected Host/Guest GPU hardware encode/decode capabilities (4:4:4, 10-bit, lossless, AV1/HEVC/H.264).
 - **Requirements & Acceptance Criteria:**
   - Invalid/unsupported hardware combinations are clearly explained in real time before connecting.

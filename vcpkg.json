@@ -1,0 +1,35 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "remoteplay",
+  "version-string": "0.1.0",
+  "description": "Low-latency, lossless-capable dual-mode (Host & Guest) remote gaming and cooperative play platform.",
+  "builtin-baseline": "0699a19d0c6386247ce50d4dedbb8217d484d536",
+  "dependencies": [
+    "sdl3",
+    {
+      "name": "imgui",
+      "features": [
+        "sdl3-binding",
+        "dx11-binding",
+        "dx12-binding",
+        "docking-experimental"
+      ]
+    },
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": [
+        "avcodec",
+        "nvcodec",
+        "qsv"
+      ]
+    },
+    "libdatachannel",
+    "openssl",
+    "opus",
+    "spdlog",
+    "nlohmann-json",
+    "gtest",
+    "benchmark"
+  ]
+}
