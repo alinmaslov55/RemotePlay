@@ -1,0 +1,106 @@
+#include "remoteplay/core/Ids.hpp"
+#include "remoteplay/core/MemoryPool.hpp"
+#include "remoteplay/core/Permissions.hpp"
+
+#include <array>
+#include <benchmark/benchmark.h>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace {
+
+using namespace remoteplay::core;
+
+/// Baseline compact binary mouse-move packet layout (16 bytes, little-endian).
+struct BinaryMousePacket {
+    std::uint8_t type{2};
+    std::uint8_t flags{0};
+    std::uint16_t seq{0};
+    std::uint32_t timestampUs{0};
+    std::int32_t dx{0};
+    std::int32_t dy{0};
+};
+static_assert(sizeof(BinaryMousePacket) == 16);
+
+void bmBinaryInputPackUnpack(benchmark::State& state) {
+    std::array<std::byte, sizeof(BinaryMousePacket)> wire{};
+    BinaryMousePacket in{};
+    in.dx = 7;
+    in.dy = -3;
+    BinaryMousePacket out{};
+
+    for (auto _ : state) {
+        ++in.seq;
+        in.timestampUs += 1000;
+        std::memcpy(wire.data(), &in, sizeof(BinaryMousePacket));
+        benchmark::DoNotOptimize(wire);
+        std::memcpy(&out, wire.data(), sizeof(BinaryMousePacket));
+        benchmark::DoNotOptimize(out);
+    }
+}
+
+void bmDeviceIdHexRoundTrip(benchmark::State& state) {
+    const std::string hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    for (auto _ : state) {
+        auto id = DeviceId::fromHex(hex);
+        benchmark::DoNotOptimize(id);
+    }
+}
+
+void bmPermissionBitmaskCheck(benchmark::State& state) {
+    const auto perms = PermissionFlags::coOpGaming();
+    std::uint32_t allowed = 0;
+    for (auto _ : state) {
+        allowed += perms.has(Permission::Gamepad) ? 1U : 0U;
+        allowed += perms.has(Permission::Keyboard) ? 1U : 0U;
+    }
+    benchmark::DoNotOptimize(allowed);
+}
+
+void bmSharedPoolFanOut3Guests(benchmark::State& state) {
+    FixedBlockPool pool(4096, 32);
+    for (auto _ : state) {
+        auto buf = pool.acquire();
+        buf.setSize(1400);
+        auto g1 = buf.intoShared();
+        auto g2 = g1;
+        auto g3 = g1;
+        benchmark::DoNotOptimize(g1.view().data());
+        benchmark::DoNotOptimize(g2.view().data());
+        benchmark::DoNotOptimize(g3.view().data());
+    }
+}
+
+void bmFecXorShardThroughput(benchmark::State& state) {
+    constexpr std::size_t kMtuShardBytes = 1400;
+    constexpr std::size_t kDataShards = 8;
+    alignas(64) std::array<std::array<std::uint8_t, kMtuShardBytes>, kDataShards> dataShards{};
+    alignas(64) std::array<std::uint8_t, kMtuShardBytes> parityShard{};
+
+    for (std::size_t s = 0; s < kDataShards; ++s) {
+        for (std::size_t i = 0; i < kMtuShardBytes; ++i) {
+            dataShards[s][i] = static_cast<std::uint8_t>((s * 31U + i) & 0xFFU);
+        }
+    }
+
+    for (auto _ : state) {
+        parityShard.fill(0);
+        for (std::size_t s = 0; s < kDataShards; ++s) {
+            for (std::size_t i = 0; i < kMtuShardBytes; ++i) {
+                parityShard[i] ^= dataShards[s][i];
+            }
+        }
+        benchmark::DoNotOptimize(parityShard);
+    }
+    state.SetBytesProcessed(static_cast<std::int64_t>(state.iterations()) *
+                            static_cast<std::int64_t>(kDataShards * kMtuShardBytes));
+}
+
+BENCHMARK(bmBinaryInputPackUnpack);
+BENCHMARK(bmDeviceIdHexRoundTrip);
+BENCHMARK(bmPermissionBitmaskCheck);
+BENCHMARK(bmSharedPoolFanOut3Guests);
+BENCHMARK(bmFecXorShardThroughput);
+
+} // namespace

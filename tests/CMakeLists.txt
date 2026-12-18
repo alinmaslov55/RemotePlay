@@ -5,8 +5,10 @@ add_executable(
     concurrency_test.cpp
     config_test.cpp
     core_types_test.cpp
+    fuzz_property_test.cpp
     interfaces_test.cpp
     logging_test.cpp
+    mock_pipeline_test.cpp
     single_instance_test.cpp
     smoke_test.cpp
     test_alloc_tracker.cpp
@@ -15,7 +17,9 @@ add_executable(
 target_link_libraries(
     rp_tests
     PRIVATE
-        GTest::gtest_main
+        GTest::gmock_main
+        GTest::gmock
+        GTest::gtest
         RemotePlay::Core
         RemotePlay::Protocol
         RemotePlay::Security
@@ -31,11 +35,16 @@ target_link_libraries(
 include(GoogleTest)
 gtest_discover_tests(rp_tests)
 
-add_executable(rp_benchmarks smoke_benchmark.cpp)
+add_executable(
+    rp_benchmarks
+    protocol_benchmark.cpp
+    smoke_benchmark.cpp
+)
 
 target_link_libraries(
     rp_benchmarks
     PRIVATE
         benchmark::benchmark_main
         RemotePlay::Core
+        RemotePlay::Protocol
 )

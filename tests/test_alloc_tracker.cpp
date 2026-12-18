@@ -10,6 +10,8 @@ thread_local std::size_t g_heapAllocationCount = 0;
 
 } // namespace
 
+#if !defined(__SANITIZE_ADDRESS__)
+
 void* operator new(std::size_t size) {
     if (g_trackHeapAllocations) {
         ++g_heapAllocationCount;
@@ -54,6 +56,8 @@ void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept {
     _aligned_free(ptr);
 }
 #endif
+
+#endif // !defined(__SANITIZE_ADDRESS__)
 
 namespace remoteplay::test {
 

@@ -39,6 +39,12 @@ if(MSVC)
 
     if(RP_ENABLE_ASAN)
         target_compile_options(rp_perf_flags INTERFACE /fsanitize=address)
+        target_compile_definitions(
+            rp_perf_flags
+            INTERFACE
+                _DISABLE_VECTOR_ANNOTATION
+                _DISABLE_STRING_ANNOTATION
+        )
         target_link_options(rp_perf_flags INTERFACE /INCREMENTAL:NO)
     endif()
 else()
