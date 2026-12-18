@@ -4,10 +4,12 @@ set(RP_INCLUDE_DIR "${PROJECT_SOURCE_DIR}/include")
 add_library(
     rp_core
     STATIC
+        core/CliOptions.cpp
         core/Config.cpp
         core/Error.cpp
         core/Ids.cpp
         core/Logging.cpp
+        core/SingleInstance.cpp
         core/Version.cpp
 )
 add_library(RemotePlay::Core ALIAS rp_core)
@@ -88,7 +90,7 @@ target_link_libraries(
 )
 
 # 7. rp_host (isolated Host engine)
-add_library(rp_host STATIC host/HostStub.cpp)
+add_library(rp_host STATIC host/HostEngine.cpp host/HostStub.cpp)
 add_library(RemotePlay::Host ALIAS rp_host)
 target_include_directories(rp_host PUBLIC "${RP_INCLUDE_DIR}")
 target_link_libraries(
@@ -103,7 +105,7 @@ target_link_libraries(
 )
 
 # 8. rp_guest (isolated Guest engine)
-add_library(rp_guest STATIC guest/GuestStub.cpp)
+add_library(rp_guest STATIC guest/GuestEngine.cpp guest/GuestStub.cpp)
 add_library(RemotePlay::Guest ALIAS rp_guest)
 target_include_directories(rp_guest PUBLIC "${RP_INCLUDE_DIR}")
 target_link_libraries(
@@ -118,7 +120,7 @@ target_link_libraries(
 )
 
 # 9. rp_session (unified dual-mode coordinator switching between rp_host and rp_guest)
-add_library(rp_session STATIC session/SessionStub.cpp)
+add_library(rp_session STATIC session/ApplicationController.cpp session/SessionStub.cpp)
 add_library(RemotePlay::Session ALIAS rp_session)
 target_include_directories(rp_session PUBLIC "${RP_INCLUDE_DIR}")
 target_link_libraries(

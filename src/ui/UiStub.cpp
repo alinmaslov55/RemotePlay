@@ -1,27 +1,27 @@
 #include "remoteplay/ui/UiStub.hpp"
 
+#include "remoteplay/core/Logging.hpp"
 #include "remoteplay/core/Version.hpp"
-#include "remoteplay/session/SessionStub.hpp"
 
 #include <SDL3/SDL_version.h>
 #include <imgui.h>
-#include <spdlog/spdlog.h>
 
 namespace remoteplay::ui {
 
-int runUnifiedApp(int /*argc*/, char* /*argv*/[]) {
+int runUnifiedApp(session::ApplicationController& controller, const core::CliOptions& options) {
     IMGUI_CHECKVERSION();
     ImGuiContext* ctx = ImGui::CreateContext();
     if (ctx == nullptr) {
         return 1;
     }
 
-    spdlog::info("RemotePlay v{} (SDL3 {}, ImGui {}) scaffold ready.", core::versionString(),
-                 SDL_GetVersion(), ImGui::GetVersion());
+    RP_LOG_INFO(core::LogCategory::Ui,
+                "RemotePlay v{} UI shell ready (SDL3 {}, ImGui {}, profile='{}', mode={})",
+                core::versionString(), SDL_GetVersion(), ImGui::GetVersion(), options.profile,
+                static_cast<int>(controller.currentMode()));
 
-    const auto mode = session::defaultMode();
     ImGui::DestroyContext(ctx);
-    return mode == session::AppMode::Idle ? 0 : 1;
+    return 0;
 }
 
 std::string_view imguiVersionString() noexcept {

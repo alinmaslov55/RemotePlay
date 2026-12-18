@@ -1,0 +1,85 @@
+#pragma once
+
+#include "remoteplay/core/Config.hpp"
+#include "remoteplay/core/Error.hpp"
+#include "remoteplay/core/Ids.hpp"
+#include "remoteplay/input/IInputInjector.hpp"
+#include "remoteplay/input/IVirtualGamepad.hpp"
+#include "remoteplay/media/IAudioCapture.hpp"
+#include "remoteplay/media/IVideoCapture.hpp"
+#include "remoteplay/media/IVideoEncoder.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace remoteplay::host {
+
+struct HostStartOptions {
+    core::AppConfig config{};
+    core::DeviceId localDeviceId{};
+    bool headless{false};
+    bool allowLoopback{false};
+};
+
+/// Isolated Host engine interface owning screen/audio capture, hardware encoding,
+/// input injection, virtual gamepads, and listening network sockets.
+class IHostEngine {
+public:
+    virtual ~IHostEngine() = default;
+
+    IHostEngine(const IHostEngine&) = delete;
+    IHostEngine& operator=(const IHostEngine&) = delete;
+    IHostEngine(IHostEngine&&) = delete;
+    IHostEngine& operator=(IHostEngine&&) = delete;
+
+    [[nodiscard]] virtual core::Status start(const HostStartOptions& options) = 0;
+    virtual void stop() noexcept = 0;
+
+    [[nodiscard]] virtual bool isRunning() const noexcept = 0;
+    [[nodiscard]] virtual std::size_t activeResourceCount() const noexcept = 0;
+    [[nodiscard]] virtual std::string_view activePairingCode() const noexcept = 0;
+    [[nodiscard]] virtual std::uint16_t listeningPort() const noexcept = 0;
+
+protected:
+    IHostEngine() = default;
+};
+
+/// Default Host engine implementation managing deterministic reverse-order teardown
+/// of all Host-only resources (sockets -> gamepads -> injector -> audio -> encoder -> capture).
+class DefaultHostEngine final : public IHostEngine {
+public:
+    DefaultHostEngine() = default;
+    ~DefaultHostEngine() override;
+
+    void attachVideoCapture(std::unique_ptr<media::IVideoCapture> capture);
+    void attachVideoEncoder(std::unique_ptr<media::IVideoEncoder> encoder);
+    void attachAudioCapture(std::unique_ptr<media::IAudioCapture> audioCapture);
+    void attachInputInjector(std::unique_ptr<input::IInputInjector> injector);
+    void attachVirtualGamepad(std::unique_ptr<input::IVirtualGamepad> gamepad);
+
+    [[nodiscard]] core::Status start(const HostStartOptions& options) override;
+    void stop() noexcept override;
+
+    [[nodiscard]] bool isRunning() const noexcept override;
+    [[nodiscard]] std::size_t activeResourceCount() const noexcept override;
+    [[nodiscard]] std::string_view activePairingCode() const noexcept override;
+    [[nodiscard]] std::uint16_t listeningPort() const noexcept override;
+
+private:
+    bool running_{false};
+    std::uint16_t listeningPort_{0};
+    std::string activePairingCode_{};
+    std::size_t activeSocketCount_{0};
+
+    std::unique_ptr<media::IVideoCapture> videoCapture_{};
+    std::unique_ptr<media::IVideoEncoder> videoEncoder_{};
+    std::unique_ptr<media::IAudioCapture> audioCapture_{};
+    std::unique_ptr<input::IInputInjector> inputInjector_{};
+    std::vector<std::unique_ptr<input::IVirtualGamepad>> virtualGamepads_{};
+};
+
+} // namespace remoteplay::host

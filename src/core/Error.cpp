@@ -62,6 +62,8 @@ std::string_view errorCodeName(ErrorCode code) noexcept {
         return "SessionExpired";
     case ErrorCode::InvalidState:
         return "InvalidState";
+    case ErrorCode::SelfLoopBlocked:
+        return "SelfLoopBlocked";
     }
     return "Unknown";
 }

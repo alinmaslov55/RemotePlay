@@ -51,6 +51,7 @@ enum class ErrorCode : std::uint32_t {
     PairingExpired = 602,
     SessionExpired = 603,
     InvalidState = 604,
+    SelfLoopBlocked = 605,
 };
 
 /// Returns a stable human-readable identifier for an ErrorCode.
