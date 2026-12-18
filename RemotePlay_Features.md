@@ -2,7 +2,7 @@
 
 > **Baseline Architecture Reference:** [RemotePlay_Project_Architecture.md](RemotePlay_Project_Architecture.md)  
 > **Document Type:** Engineering Requirements Analysis & Feature Backlog  
-> **Project Status:** Active (`5 / 54` features implemented — **Phase 0 complete**: `FND-001` through `FND-005`)  
+> **Project Status:** Active (`6 / 54` features implemented — Phase 0 complete; Phase 1 `CAP-001` complete)  
 > **Primary Platform:** Windows-first (C++20/23, SDL3 + Dear ImGui, Direct3D 11/12, FFmpeg + Direct NVENC), cross-platform-ready interfaces for Linux & macOS
 
 ---
@@ -189,7 +189,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `FND-003` | Unified Dual-Mode Application Runtime (Host & Guest Mode Engine) | Dual-Mode | Phase 0 | P0 | `FND-002` | `Done` |
 | `FND-004` | Lock-Free Real-Time Concurrency, Memory Pools & Thread Priority | Shared | Phase 0 | P0 | `FND-001` | `Done` |
 | `FND-005` | Automated Test Harness, Benchmarks & CI Pipeline | Shared | Phase 0 | P0 | `FND-001` | `Done` |
-| `CAP-001` | Windows DXGI Desktop Duplication Zero-Copy Capture | Host | Phase 1 | P0 | `FND-002`, `FND-004` | `Not Started` |
+| `CAP-001` | Windows DXGI Desktop Duplication Zero-Copy Capture | Host | Phase 1 | P0 | `FND-002`, `FND-004` | `Done` |
 | `CAP-002` | High-Refresh, Dirty-Rect, Cursor Metadata & Display Recovery | Host | Phase 3 | P1 | `CAP-001` | `Not Started` |
 | `CAP-003` | HDR10 & Full-Color-Space GPU Surface Pre-Processing (4:4:4 / 10-bit) | Host | Phase 1 | P0 | `CAP-001` | `Not Started` |
 | `CAP-004` | Windows Graphics Capture (WGC) Fallback & Monitor/Window Picker | Host | Phase 3 | P2 | `CAP-001`, `FND-002` | `Not Started` |
@@ -420,7 +420,7 @@ flowchart TD
 ### Domain `CAP` — Host Zero-Copy Screen Capture
 
 #### `CAP-001` — Windows DXGI Desktop Duplication Zero-Copy Capture
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Host` | **Phase:** `Phase 1` | **Priority:** `P0`
 - **Dependencies:** `FND-002`, `FND-004`
 - **What Needs to Be Done:**

@@ -1,5 +1,5 @@
-add_executable(
-    rp_tests
+set(
+    RP_TEST_SOURCES
     application_controller_test.cpp
     cli_options_test.cpp
     concurrency_test.cpp
@@ -13,6 +13,12 @@ add_executable(
     smoke_test.cpp
     test_alloc_tracker.cpp
 )
+
+if(WIN32)
+    list(APPEND RP_TEST_SOURCES dxgi_capture_test.cpp)
+endif()
+
+add_executable(rp_tests ${RP_TEST_SOURCES})
 
 target_link_libraries(
     rp_tests

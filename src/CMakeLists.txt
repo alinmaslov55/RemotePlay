@@ -53,7 +53,17 @@ target_link_libraries(
 )
 
 # 4. rp_media (depends on: rp_core)
-add_library(rp_media STATIC media/MediaStub.cpp)
+set(RP_MEDIA_SOURCES media/MediaStub.cpp)
+if(WIN32)
+    list(
+        APPEND
+        RP_MEDIA_SOURCES
+        platform/windows/DxgiDesktopDuplication.cpp
+        platform/windows/DxgiGpuContext.cpp
+    )
+endif()
+
+add_library(rp_media STATIC ${RP_MEDIA_SOURCES})
 add_library(RemotePlay::Media ALIAS rp_media)
 target_include_directories(rp_media PUBLIC "${RP_INCLUDE_DIR}")
 target_include_directories(rp_media SYSTEM PRIVATE ${FFMPEG_INCLUDE_DIRS})
@@ -66,6 +76,9 @@ target_link_libraries(
         Opus::opus
         ${FFMPEG_LIBRARIES}
 )
+if(WIN32)
+    target_link_libraries(rp_media PRIVATE d3d11 dxgi)
+endif()
 
 # 5. rp_network (depends on: rp_core, rp_protocol, rp_security)
 add_library(rp_network STATIC network/NetworkStub.cpp)
