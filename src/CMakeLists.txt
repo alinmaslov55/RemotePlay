@@ -101,6 +101,7 @@ if(WIN32)
         platform/windows/D3D11GpuColorProcessor.cpp
         platform/windows/DxgiDesktopDuplication.cpp
         platform/windows/DxgiGpuContext.cpp
+        platform/windows/NvencVideoEncoder.cpp
         platform/windows/WindowsEncoderProbe.cpp
         "${RP_GENERATED_SHADER_DIR}/CscToPacked444_1to1_cs.h"
         "${RP_GENERATED_SHADER_DIR}/CscToPacked444_Scaled_cs.h"

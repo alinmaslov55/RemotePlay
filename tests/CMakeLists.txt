@@ -16,10 +16,16 @@ set(
 )
 
 if(WIN32)
-    list(APPEND RP_TEST_SOURCES dxgi_capture_test.cpp gpu_csc_test.cpp)
+    list(APPEND RP_TEST_SOURCES dxgi_capture_test.cpp gpu_csc_test.cpp nvenc_encoder_test.cpp)
 endif()
 
 add_executable(rp_tests ${RP_TEST_SOURCES})
+
+if(WIN32)
+    target_include_directories(rp_tests SYSTEM PRIVATE ${FFMPEG_INCLUDE_DIRS})
+    target_link_directories(rp_tests PRIVATE ${FFMPEG_LIBRARY_DIRS})
+    target_link_libraries(rp_tests PRIVATE d3d11 dxgi ${FFMPEG_LIBRARIES})
+endif()
 
 target_link_libraries(
     rp_tests

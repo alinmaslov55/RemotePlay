@@ -160,6 +160,12 @@ public:
         }
 
         const DisplayOutputInfo target = displays[monitorIndex];
+        return initializeOnAdapterInternal(target.adapterIndex, target);
+    }
+
+    core::Status initializeForAdapter(std::uint32_t adapterIndex) override {
+        ensurePerMonitorDpiAwareness();
+        shutdown();
 
         ComPtr<IDXGIFactory1> factory;
         if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
@@ -167,55 +173,25 @@ public:
         }
 
         ComPtr<IDXGIAdapter1> adapter;
-        if (FAILED(factory->EnumAdapters1(target.adapterIndex, &adapter))) {
+        if (FAILED(factory->EnumAdapters1(adapterIndex, &adapter))) {
             return core::makeError(core::ErrorCode::DeviceNotFound,
-                                   "Failed to locate owning IDXGIAdapter1 for monitor " +
-                                       std::to_string(monitorIndex));
+                                   "DXGI adapterIndex " + std::to_string(adapterIndex) +
+                                       " not found");
         }
 
-        constexpr D3D_FEATURE_LEVEL kFeatureLevels[] = {
-            D3D_FEATURE_LEVEL_11_1,
-            D3D_FEATURE_LEVEL_11_0,
-        };
-
-        const UINT createFlags =
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        D3D_FEATURE_LEVEL selectedLevel = D3D_FEATURE_LEVEL_11_0;
-
-        const HRESULT hrCreate =
-            ::D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, createFlags,
-                                kFeatureLevels, static_cast<UINT>(std::size(kFeatureLevels)),
-                                D3D11_SDK_VERSION, &device_, &selectedLevel, &context_);
-        if (FAILED(hrCreate)) {
+        DXGI_ADAPTER_DESC1 adapterDesc{};
+        if (FAILED(adapter->GetDesc1(&adapterDesc))) {
             return core::makeError(core::ErrorCode::CaptureFailed,
-                                   "D3D11CreateDevice failed on adapter '" + target.adapterName +
-                                       "'");
+                                   "IDXGIAdapter1::GetDesc1 failed");
         }
 
-        // Enable ID3D11Multithread so Capture, GPU CSC, and Hardware Encode share one device
-        // safely.
-        ComPtr<ID3D11Multithread> multithread;
-        if (SUCCEEDED(device_.As(&multithread))) {
-            multithread->SetMultithreadProtected(TRUE);
-        }
+        DisplayOutputInfo info{};
+        info.adapterIndex = adapterIndex;
+        info.adapterName = wideToUtf8(adapterDesc.Description);
+        info.adapterVendorId = adapterDesc.VendorId;
+        info.colorSpace = core::ColorSpaceInfo::sdrBt709Full444();
 
-        // Request elevated GPU scheduling priority (best-effort; may require privilege on some OS
-        // builds).
-        ComPtr<IDXGIDevice> dxgiDevice;
-        if (SUCCEEDED(device_.As(&dxgiDevice))) {
-            (void)dxgiDevice->SetGPUThreadPriority(7);
-        }
-
-        activeDisplay_ = target;
-        initialized_ = true;
-
-        RP_LOG_INFO(core::LogCategory::Capture,
-                    "Initialized Host D3D11 GpuContext for monitor {} ('{}' {}x{}, adapter='{}', "
-                    "hdr={})",
-                    activeDisplay_.monitorIndex, activeDisplay_.monitorName, activeDisplay_.width,
-                    activeDisplay_.height, activeDisplay_.adapterName,
-                    activeDisplay_.colorSpace.hdr.enabled);
-        return {};
+        return initializeOnAdapterInternal(adapterIndex, info);
     }
 
     core::NativeGpuDeviceHandle nativeDevice() const noexcept override {
@@ -249,6 +225,65 @@ public:
     }
 
 private:
+    core::Status initializeOnAdapterInternal(std::uint32_t adapterIndex,
+                                             const DisplayOutputInfo& targetInfo) {
+        ComPtr<IDXGIFactory1> factory;
+        if (FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+            return core::makeError(core::ErrorCode::CaptureFailed, "CreateDXGIFactory1 failed");
+        }
+
+        ComPtr<IDXGIAdapter1> adapter;
+        if (FAILED(factory->EnumAdapters1(adapterIndex, &adapter))) {
+            return core::makeError(core::ErrorCode::DeviceNotFound,
+                                   "Failed to locate owning IDXGIAdapter1 for adapter " +
+                                       std::to_string(adapterIndex));
+        }
+
+        constexpr D3D_FEATURE_LEVEL kFeatureLevels[] = {
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+        };
+
+        const UINT createFlags =
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        D3D_FEATURE_LEVEL selectedLevel = D3D_FEATURE_LEVEL_11_0;
+
+        const HRESULT hrCreate =
+            ::D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, createFlags,
+                                kFeatureLevels, static_cast<UINT>(std::size(kFeatureLevels)),
+                                D3D11_SDK_VERSION, &device_, &selectedLevel, &context_);
+        if (FAILED(hrCreate)) {
+            return core::makeError(core::ErrorCode::CaptureFailed,
+                                   "D3D11CreateDevice failed on adapter '" +
+                                       targetInfo.adapterName + "'");
+        }
+
+        // Enable ID3D11Multithread so Capture, GPU CSC, and Hardware Encode share one device
+        // safely.
+        ComPtr<ID3D11Multithread> multithread;
+        if (SUCCEEDED(device_.As(&multithread))) {
+            multithread->SetMultithreadProtected(TRUE);
+        }
+
+        // Request elevated GPU scheduling priority (best-effort; may require privilege on some OS
+        // builds).
+        ComPtr<IDXGIDevice> dxgiDevice;
+        if (SUCCEEDED(device_.As(&dxgiDevice))) {
+            (void)dxgiDevice->SetGPUThreadPriority(7);
+        }
+
+        activeDisplay_ = targetInfo;
+        initialized_ = true;
+
+        RP_LOG_INFO(core::LogCategory::Capture,
+                    "Initialized Host D3D11 GpuContext (adapterIndex={}, adapter='{}', "
+                    "monitor='{}' {}x{}, hdr={})",
+                    activeDisplay_.adapterIndex, activeDisplay_.adapterName,
+                    activeDisplay_.monitorName, activeDisplay_.width, activeDisplay_.height,
+                    activeDisplay_.colorSpace.hdr.enabled);
+        return {};
+    }
+
     ComPtr<ID3D11Device> device_{};
     ComPtr<ID3D11DeviceContext> context_{};
     DisplayOutputInfo activeDisplay_{};

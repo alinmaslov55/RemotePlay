@@ -46,6 +46,10 @@ public:
     /// Initializes the authoritative GPU device bound to the adapter owning `monitorIndex`.
     [[nodiscard]] virtual core::Status initializeForMonitor(std::uint32_t monitorIndex) = 0;
 
+    /// Initializes an authoritative GPU device directly on physical DXGI adapter `adapterIndex`
+    /// (e.g., a discrete dGPU without an attached monitor on hybrid laptops).
+    [[nodiscard]] virtual core::Status initializeForAdapter(std::uint32_t adapterIndex) = 0;
+
     [[nodiscard]] virtual core::NativeGpuDeviceHandle nativeDevice() const noexcept = 0;
     [[nodiscard]] virtual const DisplayOutputInfo& activeDisplay() const noexcept = 0;
     [[nodiscard]] virtual bool isInitialized() const noexcept = 0;
