@@ -5,11 +5,13 @@ add_library(
     rp_core
     STATIC
         core/CliOptions.cpp
+        core/Clock.cpp
         core/Config.cpp
         core/Error.cpp
         core/Ids.cpp
         core/Logging.cpp
         core/SingleInstance.cpp
+        core/ThreadUtils.cpp
         core/Version.cpp
 )
 add_library(RemotePlay::Core ALIAS rp_core)
@@ -22,6 +24,9 @@ target_link_libraries(
         spdlog::spdlog
         nlohmann_json::nlohmann_json
 )
+if(WIN32)
+    target_link_libraries(rp_core PRIVATE avrt)
+endif()
 
 # 2. rp_protocol (zero-dependency binary wire protocol shared by Host, Guest & Signaling)
 add_library(rp_protocol STATIC protocol/ProtocolStub.cpp)

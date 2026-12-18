@@ -2,7 +2,7 @@
 
 > **Baseline Architecture Reference:** [RemotePlay_Project_Architecture.md](RemotePlay_Project_Architecture.md)  
 > **Document Type:** Engineering Requirements Analysis & Feature Backlog  
-> **Project Status:** Active (`3 / 54` features implemented — `FND-001`, `FND-002`, `FND-003` complete)  
+> **Project Status:** Active (`4 / 54` features implemented — `FND-001` through `FND-004` complete)  
 > **Primary Platform:** Windows-first (C++20/23, SDL3 + Dear ImGui, Direct3D 11/12, FFmpeg + Direct NVENC), cross-platform-ready interfaces for Linux & macOS
 
 ---
@@ -187,7 +187,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `FND-001` | Project Scaffolding, CMake Build System & Dependency Management | Shared | Phase 0 | P0 | None | `Done` |
 | `FND-002` | Shared Core Domain Models, Logging, Config & Platform Interfaces | Shared | Phase 0 | P0 | `FND-001` | `Done` |
 | `FND-003` | Unified Dual-Mode Application Runtime (Host & Guest Mode Engine) | Dual-Mode | Phase 0 | P0 | `FND-002` | `Done` |
-| `FND-004` | Lock-Free Real-Time Concurrency, Memory Pools & Thread Priority | Shared | Phase 0 | P0 | `FND-001` | `Not Started` |
+| `FND-004` | Lock-Free Real-Time Concurrency, Memory Pools & Thread Priority | Shared | Phase 0 | P0 | `FND-001` | `Done` |
 | `FND-005` | Automated Test Harness, Benchmarks & CI Pipeline | Shared | Phase 0 | P0 | `FND-001` | `Not Started` |
 | `CAP-001` | Windows DXGI Desktop Duplication Zero-Copy Capture | Host | Phase 1 | P0 | `FND-002`, `FND-004` | `Not Started` |
 | `CAP-002` | High-Refresh, Dirty-Rect, Cursor Metadata & Display Recovery | Host | Phase 3 | P1 | `CAP-001` | `Not Started` |
@@ -391,7 +391,7 @@ flowchart TD
   - While in Guest Mode, zero Host listening sockets or capture handles exist in the process.
 
 #### `FND-004` — Lock-Free Real-Time Concurrency, Memory Pools & Thread Priority Framework
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Shared` | **Phase:** `Phase 0` | **Priority:** `P0`
 - **Dependencies:** `FND-001`
 - **What Needs to Be Done:**

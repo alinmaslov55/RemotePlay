@@ -1,44 +1,14 @@
 #include "remoteplay/core/Logging.hpp"
 
-#include <atomic>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
-#include <new>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
-namespace {
-
-thread_local bool g_trackHeapAllocations = false;
-thread_local std::size_t g_heapAllocationCount = 0;
-
-} // namespace
-
-void* operator new(std::size_t size) {
-    if (g_trackHeapAllocations) {
-        ++g_heapAllocationCount;
-    }
-    if (size == 0) {
-        size = 1;
-    }
-    void* ptr = std::malloc(size);
-    if (ptr == nullptr) {
-        throw std::bad_alloc();
-    }
-    return ptr;
-}
-
-void operator delete(void* ptr) noexcept {
-    std::free(ptr);
-}
-
-void operator delete(void* ptr, std::size_t) noexcept {
-    std::free(ptr);
-}
+#include "test_alloc_tracker.hpp"
 
 namespace {
 
@@ -50,18 +20,16 @@ TEST(LoggingTest, ZeroAllocationsWhenFilteredOut) {
     cfg.enableConsole = false;
     ASSERT_TRUE(initializeLogging(cfg).has_value());
 
-    g_heapAllocationCount = 0;
-    g_trackHeapAllocations = true;
-
-    for (int i = 0; i < 1000; ++i) {
-        RP_LOG_TRACE(LogCategory::Capture, "frame={} msg={}", i,
-                     std::string("expensive_arg_must_not_allocate"));
-        RP_LOG_DEBUG(LogCategory::Input, "dx={} dy={} note={}", i, -i,
-                     std::string("another_heap_string_skipped"));
+    {
+        remoteplay::test::ScopedAllocationCounter allocs;
+        for (int i = 0; i < 1000; ++i) {
+            RP_LOG_TRACE(LogCategory::Capture, "frame={} msg={}", i,
+                         std::string("expensive_arg_must_not_allocate"));
+            RP_LOG_DEBUG(LogCategory::Input, "dx={} dy={} note={}", i, -i,
+                         std::string("another_heap_string_skipped"));
+        }
+        EXPECT_EQ(allocs.allocations(), 0U);
     }
-
-    g_trackHeapAllocations = false;
-    EXPECT_EQ(g_heapAllocationCount, 0U);
 
     shutdownLogging();
 }
