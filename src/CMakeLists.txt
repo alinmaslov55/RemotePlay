@@ -95,10 +95,29 @@ if(WIN32)
     rp_compile_hlsl_cs("CscTo420.hlsl" "CS_RgbToSemiPlanar420" "g_csRgbToSemiPlanar420_1to1" "CscTo420_1to1_cs.h" 0)
     rp_compile_hlsl_cs("CscTo420.hlsl" "CS_RgbToSemiPlanar420" "g_csRgbToSemiPlanar420_Scaled" "CscTo420_Scaled_cs.h" 1)
 
+    function(rp_compile_hlsl_shader hlsl_name profile entry_point var_name out_header_var)
+        set(src_path "${RP_SHADER_SRC_DIR}/${hlsl_name}")
+        set(out_path "${RP_GENERATED_SHADER_DIR}/${out_header_var}")
+        add_custom_command(
+            OUTPUT "${out_path}"
+            COMMAND
+                "${RP_FXC_EXECUTABLE}" /nologo /T "${profile}" /O3
+                /E "${entry_point}" /Vn "${var_name}"
+                /Fh "${out_path}" "${src_path}"
+            DEPENDS "${src_path}"
+            COMMENT "Compiling HLSL shader ${hlsl_name} (${profile}:${entry_point})"
+            VERBATIM
+        )
+    endfunction()
+
+    rp_compile_hlsl_shader("PresentFullscreenVS.hlsl" "vs_5_0" "VS_Fullscreen" "g_vsPresentFullscreen" "PresentFullscreen_vs.h")
+    rp_compile_hlsl_shader("PresentYuvToRgbPS.hlsl" "ps_5_0" "PS_YuvToRgb" "g_psPresentYuvToRgb" "PresentYuvToRgb_ps.h")
+
     list(
         APPEND
         RP_MEDIA_SOURCES
         platform/windows/D3D11GpuColorProcessor.cpp
+        platform/windows/D3D11VideoRenderer.cpp
         platform/windows/DxgiDesktopDuplication.cpp
         platform/windows/DxgiGpuContext.cpp
         platform/windows/DxgiHdrSwapchainHelper.cpp
@@ -111,6 +130,8 @@ if(WIN32)
         "${RP_GENERATED_SHADER_DIR}/CscToPlanar444_Scaled_cs.h"
         "${RP_GENERATED_SHADER_DIR}/CscTo420_1to1_cs.h"
         "${RP_GENERATED_SHADER_DIR}/CscTo420_Scaled_cs.h"
+        "${RP_GENERATED_SHADER_DIR}/PresentFullscreen_vs.h"
+        "${RP_GENERATED_SHADER_DIR}/PresentYuvToRgb_ps.h"
     )
 endif()
 
@@ -203,7 +224,11 @@ target_link_libraries(
 )
 
 # 10. rp_ui (depends on: rp_core, rp_session)
-add_library(rp_ui STATIC ui/UiStub.cpp)
+set(RP_UI_SOURCES ui/UiStub.cpp)
+if(WIN32)
+    list(APPEND RP_UI_SOURCES ui/SdlDxgiOverlayHost.cpp)
+endif()
+add_library(rp_ui STATIC ${RP_UI_SOURCES})
 add_library(RemotePlay::UI ALIAS rp_ui)
 target_include_directories(rp_ui PUBLIC "${RP_INCLUDE_DIR}")
 target_link_libraries(

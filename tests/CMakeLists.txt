@@ -19,6 +19,7 @@ if(WIN32)
     list(
         APPEND
         RP_TEST_SOURCES
+        d3d11_renderer_test.cpp
         dec002_color_hdr_test.cpp
         dxgi_capture_test.cpp
         gpu_csc_test.cpp
@@ -32,7 +33,7 @@ add_executable(rp_tests ${RP_TEST_SOURCES})
 if(WIN32)
     target_include_directories(rp_tests SYSTEM PRIVATE ${FFMPEG_INCLUDE_DIRS})
     target_link_directories(rp_tests PRIVATE ${FFMPEG_LIBRARY_DIRS})
-    target_link_libraries(rp_tests PRIVATE d3d11 dxgi ${FFMPEG_LIBRARIES})
+    target_link_libraries(rp_tests PRIVATE d3d11 dxgi SDL3::SDL3 imgui::imgui ${FFMPEG_LIBRARIES})
 endif()
 
 target_link_libraries(

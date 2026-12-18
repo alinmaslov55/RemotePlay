@@ -5,6 +5,7 @@
 #include "remoteplay/core/NativeHandles.hpp"
 
 #include <cstdint>
+#include <functional>
 
 namespace remoteplay::media {
 
@@ -14,11 +15,36 @@ struct VideoRendererConfig {
     bool allowTearingVrr{true};
     bool requireNative1to1{true};
     bool enableHdr10{false};
+    bool prefer10BitOutput{true};
+    bool useFloat16Backbuffer{false};
 };
 
 struct PresentHints {
     bool allowTearing{true};
     bool renderOverlayHud{true};
+};
+
+/// Opaque handle bundle passed to same-pass UI/HUD overlay callbacks (e.g. Dear ImGui DX11)
+/// right after video draw and right before DXGI Present() — zero extra compositor copies.
+struct OverlayRenderTarget {
+    void* nativeDevice{nullptr};
+    void* nativeContext{nullptr};
+    void* renderTargetView{nullptr};
+    void* backBufferTexture{nullptr};
+    std::uint32_t width{0};
+    std::uint32_t height{0};
+    bool hdr10Active{false};
+};
+
+using OverlayRenderCallback = std::function<void(const OverlayRenderTarget&)>;
+
+/// Live presentation latency & swapchain telemetry exposed to the Guest HUD and tests.
+struct RendererStats {
+    double lastPresentSubmitMs{0.0};
+    double lastGpuShaderMs{0.0};
+    std::uint64_t presentedFrames{0};
+    bool tearingActive{false};
+    bool hdr10Active{false};
 };
 
 /// Platform-independent zero-copy GPU video presenter (Direct3D 11/12 / Vulkan / Metal).
@@ -41,6 +67,16 @@ public:
                                                const PresentHints& hints) = 0;
 
     virtual void updateCursor(const core::CursorMetadata& cursor) noexcept = 0;
+
+    /// Registers an optional overlay callback rendered into the active backbuffer before flip.
+    virtual void setOverlayCallback(OverlayRenderCallback callback) {
+        (void)callback;
+    }
+
+    [[nodiscard]] virtual RendererStats stats() const noexcept {
+        return {};
+    }
+
     virtual void shutdown() noexcept = 0;
 
 protected:
