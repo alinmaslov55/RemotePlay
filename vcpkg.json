@@ -24,7 +24,19 @@
         "qsv"
       ]
     },
-    "libdatachannel",
+    {
+      "name": "libdatachannel",
+      "features": [
+        "ws",
+        "srtp"
+      ]
+    },
+    {
+      "name": "libsrtp",
+      "features": [
+        "openssl"
+      ]
+    },
     "openssl",
     "opus",
     "spdlog",

@@ -1,0 +1,41 @@
+diff --git a/src/udp.c b/src/udp.c
+index 1111111..2222222 100644
+--- a/src/udp.c
++++ b/src/udp.c
+@@ -81,6 +81,33 @@ static socket_t create_socket_for_addrinfo(const udp_socket_config_t *config,
+ 	// Set buffer size up to 1 MiB for performance
+-	const sockopt_t buffer_size = 1 * 1024 * 1024;
+-	setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (const char *)&buffer_size, sizeof(buffer_size));
+-	setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char *)&buffer_size, sizeof(buffer_size));
++	// RemotePlay: negotiate 16 MiB UDP kernel buffers (fallback 16 -> 8 -> 4 -> 1 MiB)
++	// to prevent kernel UDP drops during 500+ Mbps lossless video bursts.
++	const sockopt_t buffer_ladder[] = {
++	    16 * 1024 * 1024,
++	    8 * 1024 * 1024,
++	    4 * 1024 * 1024,
++	    1 * 1024 * 1024,
++	};
++	for (size_t i = 0; i < sizeof(buffer_ladder) / sizeof(buffer_ladder[0]); ++i) {
++		const sockopt_t sz = buffer_ladder[i];
++		if (setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (const char *)&sz, sizeof(sz)) == 0) {
++			break;
++		}
++	}
++	for (size_t i = 0; i < sizeof(buffer_ladder) / sizeof(buffer_ladder[0]); ++i) {
++		const sockopt_t sz = buffer_ladder[i];
++		if (setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char *)&sz, sizeof(sz)) == 0) {
++			break;
++		}
++	}
++
++#ifdef _WIN32
++#ifndef SIO_UDP_CONNRESET
++#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
++#endif
++	BOOL new_behavior = FALSE;
++	DWORD bytes_returned = 0;
++	WSAIoctl(sock, SIO_UDP_CONNRESET, &new_behavior, sizeof(new_behavior), NULL, 0,
++	         &bytes_returned, NULL, NULL);
++#endif
+ 
+ 	ctl_t nbio = 1;

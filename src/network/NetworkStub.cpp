@@ -1,12 +1,11 @@
 #include "remoteplay/network/NetworkStub.hpp"
 
-#include <rtc/rtc.hpp>
+#include "remoteplay/network/NetworkRuntime.hpp"
 
 namespace remoteplay::network {
 
 bool isNetworkSubsystemReady() noexcept {
-    rtc::InitLogger(rtc::LogLevel::Warning);
-    return true;
+    return initializeNetworkRuntime().has_value() && isSrtpMediaSupported();
 }
 
 } // namespace remoteplay::network

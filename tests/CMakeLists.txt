@@ -10,6 +10,7 @@ set(
     interfaces_test.cpp
     logging_test.cpp
     mock_pipeline_test.cpp
+    peer_connection_test.cpp
     single_instance_test.cpp
     smoke_test.cpp
     test_alloc_tracker.cpp
@@ -33,7 +34,7 @@ add_executable(rp_tests ${RP_TEST_SOURCES})
 if(WIN32)
     target_include_directories(rp_tests SYSTEM PRIVATE ${FFMPEG_INCLUDE_DIRS})
     target_link_directories(rp_tests PRIVATE ${FFMPEG_LIBRARY_DIRS})
-    target_link_libraries(rp_tests PRIVATE d3d11 dxgi SDL3::SDL3 imgui::imgui ${FFMPEG_LIBRARIES})
+    target_link_libraries(rp_tests PRIVATE d3d11 dxgi ws2_32 SDL3::SDL3 imgui::imgui ${FFMPEG_LIBRARIES})
 endif()
 
 target_link_libraries(

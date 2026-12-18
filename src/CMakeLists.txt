@@ -154,7 +154,14 @@ if(WIN32)
 endif()
 
 # 5. rp_network (depends on: rp_core, rp_protocol, rp_security)
-add_library(rp_network STATIC network/NetworkStub.cpp)
+add_library(
+    rp_network
+    STATIC
+        network/NetworkRuntime.cpp
+        network/NetworkStub.cpp
+        network/PeerConnection.cpp
+        network/SocketTuning.cpp
+)
 add_library(RemotePlay::Network ALIAS rp_network)
 target_include_directories(rp_network PUBLIC "${RP_INCLUDE_DIR}")
 target_link_libraries(
@@ -166,6 +173,15 @@ target_link_libraries(
     PRIVATE
         LibDataChannel::LibDataChannel
 )
+if(WIN32)
+    target_link_libraries(rp_network PRIVATE ws2_32)
+    if(MSVC)
+        # Upstream libdatachannel exports `struct RTC_CPP_EXPORT Message : std::vector<std::byte>`
+        # when built as a DLL with RTC_ENABLE_MEDIA=1, causing LNK2005 on non-LTCG MSVC builds
+        # (Debug/RelWithDebInfo/ASan) whenever another TU instantiates std::vector<std::byte>.
+        target_link_options(rp_network INTERFACE $<$<NOT:$<CONFIG:Release>>:/FORCE:MULTIPLE>)
+    endif()
+endif()
 
 # 6. rp_input (depends on: rp_core, rp_protocol, rp_security)
 add_library(rp_input STATIC input/InputStub.cpp)
