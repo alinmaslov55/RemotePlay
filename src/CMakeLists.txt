@@ -53,7 +53,12 @@ target_link_libraries(
 )
 
 # 4. rp_media (depends on: rp_core)
-set(RP_MEDIA_SOURCES media/MediaStub.cpp)
+set(
+    RP_MEDIA_SOURCES
+    media/BitstreamMetadata.cpp
+    media/FidelityProfiles.cpp
+    media/MediaStub.cpp
+)
 set(RP_GENERATED_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
 if(WIN32)
     find_program(
@@ -96,6 +101,7 @@ if(WIN32)
         platform/windows/D3D11GpuColorProcessor.cpp
         platform/windows/DxgiDesktopDuplication.cpp
         platform/windows/DxgiGpuContext.cpp
+        platform/windows/WindowsEncoderProbe.cpp
         "${RP_GENERATED_SHADER_DIR}/CscToPacked444_1to1_cs.h"
         "${RP_GENERATED_SHADER_DIR}/CscToPacked444_Scaled_cs.h"
         "${RP_GENERATED_SHADER_DIR}/CscToPlanar444_1to1_cs.h"

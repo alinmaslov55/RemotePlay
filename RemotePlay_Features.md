@@ -2,7 +2,7 @@
 
 > **Baseline Architecture Reference:** [RemotePlay_Project_Architecture.md](RemotePlay_Project_Architecture.md)  
 > **Document Type:** Engineering Requirements Analysis & Feature Backlog  
-> **Project Status:** Active (`7 / 54` features implemented — Phase 0 complete; Phase 1 `CAP-001`, `CAP-003` complete)  
+> **Project Status:** Active (`8 / 54` features implemented — Phase 0 complete; Phase 1 `CAP-001`, `CAP-003`, `ENC-001` complete)  
 > **Primary Platform:** Windows-first (C++20/23, SDL3 + Dear ImGui, Direct3D 11/12, FFmpeg + Direct NVENC), cross-platform-ready interfaces for Linux & macOS
 
 ---
@@ -193,7 +193,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `CAP-002` | High-Refresh, Dirty-Rect, Cursor Metadata & Display Recovery | Host | Phase 3 | P1 | `CAP-001` | `Not Started` |
 | `CAP-003` | HDR10 & Full-Color-Space GPU Surface Pre-Processing (4:4:4 / 10-bit) | Host | Phase 1 | P0 | `CAP-001` | `Done` |
 | `CAP-004` | Windows Graphics Capture (WGC) Fallback & Monitor/Window Picker | Host | Phase 3 | P2 | `CAP-001`, `FND-002` | `Not Started` |
-| `ENC-001` | Video Encoder Abstraction, Capability Registry & Fidelity Profiles | Host | Phase 1 | P0 | `FND-002`, `FND-004` | `Not Started` |
+| `ENC-001` | Video Encoder Abstraction, Capability Registry & Fidelity Profiles | Host | Phase 1 | P0 | `FND-002`, `FND-004` | `Done` |
 | `ENC-002` | NVIDIA NVENC Zero-Copy Encoder (H.264/HEVC/AV1, 4:4:4 & Lossless) | Host | Phase 1 | P0 | `ENC-001`, `CAP-003` | `Not Started` |
 | `ENC-003` | AMD AMF Zero-Copy Hardware Encoder (H.264/HEVC/AV1, 10-bit) | Host | Phase 3 | P1 | `ENC-001`, `CAP-003` | `Not Started` |
 | `ENC-004` | Intel QuickSync / oneVPL Zero-Copy Hardware Encoder | Host | Phase 3 | P1 | `ENC-001`, `CAP-003` | `Not Started` |
@@ -477,7 +477,7 @@ flowchart TD
 ### Domain `ENC` — Host Hardware Lossless & High-Fidelity Video Encoding
 
 #### `ENC-001` — Video Encoder Abstraction, Capability Registry & Fidelity Profiles
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Host` | **Phase:** `Phase 1` | **Priority:** `P0`
 - **Dependencies:** `FND-002`, `FND-004`
 - **What Needs to Be Done:**
