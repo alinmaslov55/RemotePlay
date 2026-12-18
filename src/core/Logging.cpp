@@ -45,35 +45,14 @@ std::atomic<spdlog::async_logger*> g_fastLoggerPtr{nullptr};
 
 } // namespace
 
-void submitLogMessage(LogLevel level, LogCategory category, std::string_view message) noexcept {
+void submitLogMessage(LogLevel level, std::string_view formattedMessage) noexcept {
     auto* logger = g_fastLoggerPtr.load(std::memory_order_acquire);
     if (logger == nullptr) {
         return;
     }
 
-    // Format compact structured prefix "[Category] message" on stack to avoid extra allocations
-    constexpr std::size_t kCombinedBufSize = 576;
-    char combined[kCombinedBufSize];
-    const auto catName = logCategoryName(category);
-
-    std::size_t pos = 0;
-    combined[pos++] = '[';
-    for (const char c : catName) {
-        if (pos + 3 >= kCombinedBufSize) {
-            break;
-        }
-        combined[pos++] = c;
-    }
-    combined[pos++] = ']';
-    combined[pos++] = ' ';
-
-    const std::size_t remaining = kCombinedBufSize - pos;
-    const std::size_t copyLen = message.size() < remaining ? message.size() : remaining;
-    std::char_traits<char>::copy(combined + pos, message.data(), copyLen);
-    pos += copyLen;
-
     try {
-        logger->log(toSpdlogLevel(level), std::string_view(combined, pos));
+        logger->log(toSpdlogLevel(level), formattedMessage);
     } catch (...) {
         // Logging must never throw on hot media/input paths.
     }

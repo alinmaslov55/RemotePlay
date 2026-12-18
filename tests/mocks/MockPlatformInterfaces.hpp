@@ -17,7 +17,8 @@ class MockVideoCapture : public media::IVideoCapture {
 public:
     MOCK_METHOD(core::Status, initialize,
                 (core::NativeGpuDeviceHandle, const media::VideoCaptureConfig&), (override));
-    MOCK_METHOD(core::Result<core::GpuVideoFrame>, acquireFrame, (std::uint32_t), (override));
+    MOCK_METHOD(core::Result<std::optional<core::GpuVideoFrame>>, acquireFrame, (std::uint32_t),
+                (override));
     MOCK_METHOD(void, releaseFrame, (), (noexcept, override));
     MOCK_METHOD(core::CursorMetadata, latestCursor, (), (const, noexcept, override));
     MOCK_METHOD(core::ColorSpaceInfo, outputColorSpace, (), (const, noexcept, override));
@@ -31,7 +32,7 @@ public:
     MOCK_METHOD(media::EncoderCapabilities, capabilities, (), (const, noexcept, override));
     MOCK_METHOD(core::Status, encode,
                 (const core::GpuVideoFrame&, const media::EncodeHints&,
-                 const media::EncodedPacketCallback&),
+                 media::EncodedPacketCallback),
                 (override));
     MOCK_METHOD(core::Status, reconfigure, (const core::VideoProfile&), (override));
     MOCK_METHOD(void, requestIdr, (), (noexcept, override));
@@ -46,7 +47,7 @@ public:
                 (override));
     MOCK_METHOD(media::DecoderCapabilities, capabilities, (), (const, noexcept, override));
     MOCK_METHOD(core::Status, decode,
-                (const core::EncodedVideoPacket&, const media::DecodedFrameCallback&), (override));
+                (const core::EncodedVideoPacket&, media::DecodedFrameCallback), (override));
     MOCK_METHOD(void, reset, (), (noexcept, override));
     MOCK_METHOD(void, shutdown, (), (noexcept, override));
 };

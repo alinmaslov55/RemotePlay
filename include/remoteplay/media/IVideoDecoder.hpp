@@ -2,11 +2,11 @@
 
 #include "remoteplay/core/Error.hpp"
 #include "remoteplay/core/FrameTypes.hpp"
+#include "remoteplay/core/FunctionRef.hpp"
 #include "remoteplay/core/MediaTypes.hpp"
 #include "remoteplay/core/NativeHandles.hpp"
 
 #include <cstdint>
-#include <functional>
 
 namespace remoteplay::media {
 
@@ -21,7 +21,7 @@ struct DecoderCapabilities {
     std::uint32_t maxHeight{2160};
 };
 
-using DecodedFrameCallback = std::function<void(const core::GpuVideoFrame&)>;
+using DecodedFrameCallback = core::FunctionRef<void(const core::GpuVideoFrame&)>;
 
 /// Platform-independent zero-copy hardware video decoder interface (D3D11VA / NVDEC / VA-API).
 class IVideoDecoder {
@@ -40,7 +40,7 @@ public:
     [[nodiscard]] virtual DecoderCapabilities capabilities() const noexcept = 0;
 
     [[nodiscard]] virtual core::Status decode(const core::EncodedVideoPacket& packet,
-                                              const DecodedFrameCallback& onDecodedFrame) = 0;
+                                              DecodedFrameCallback onDecodedFrame) = 0;
 
     virtual void reset() noexcept = 0;
     virtual void shutdown() noexcept = 0;

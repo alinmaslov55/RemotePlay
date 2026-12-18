@@ -1,10 +1,12 @@
 #include "remoteplay/core/Clock.hpp"
+#include "remoteplay/core/FunctionRef.hpp"
 #include "remoteplay/core/MemoryPool.hpp"
 #include "remoteplay/core/MpscQueue.hpp"
 #include "remoteplay/core/SpscQueue.hpp"
 #include "remoteplay/core/StoppableWorker.hpp"
 #include "remoteplay/core/ThreadUtils.hpp"
 #include "remoteplay/core/TripleBufferMailbox.hpp"
+#include "remoteplay/core/WaitableSignal.hpp"
 
 #include "test_alloc_tracker.hpp"
 
@@ -260,6 +262,70 @@ TEST(ConcurrencyTest, ClockMmcssPriorityAndStoppableWorker) {
 
     EXPECT_FALSE(worker.isRunning());
     EXPECT_LT(stopMs, 200);
+}
+
+TEST(ConcurrencyTest, FunctionRefZeroAllocLargeCaptureAndWaitableSignalWakeup) {
+    struct LargeCapture {
+        std::array<std::uint64_t, 16> payload{};
+    } big{};
+    big.payload[0] = 42;
+    std::uint64_t accum = 0;
+
+    auto invokeRef = [](FunctionRef<void(std::uint64_t)> cb, std::uint64_t v) { cb(v); };
+
+    {
+        remoteplay::test::ScopedAllocationCounter allocs;
+        auto largeLambda = [big, &accum](std::uint64_t x) noexcept { accum += big.payload[0] + x; };
+        for (std::uint64_t i = 0; i < 1000; ++i) {
+            invokeRef(largeLambda, i);
+        }
+        EXPECT_EQ(allocs.allocations(), 0U);
+    }
+    EXPECT_EQ(accum, 42000U + (999U * 1000U) / 2U);
+
+    WaitableSignal signal;
+    SpscQueue<int, 32> queue;
+    std::atomic<int> sum{0};
+
+    StoppableWorker consumer;
+    consumer.start("rp_test_signal_consumer", ThreadRole::Default, [&](std::stop_token st) {
+        while (!st.stop_requested()) {
+            const auto epoch = signal.currentEpoch();
+            int val = 0;
+            bool drainedAny = false;
+            while (queue.tryPop(val)) {
+                sum.fetch_add(val, std::memory_order_relaxed);
+                drainedAny = true;
+            }
+            if (!drainedAny) {
+                signal.waitAfter(epoch, st);
+            }
+        }
+        int val = 0;
+        while (queue.tryPop(val)) {
+            sum.fetch_add(val, std::memory_order_relaxed);
+        }
+    });
+
+    for (int i = 1; i <= 20; ++i) {
+        ASSERT_TRUE(queue.tryPush(i));
+        signal.notifyOne();
+        if (i == 10) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+
+    while (sum.load(std::memory_order_relaxed) < 210) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    const auto stopT0 = std::chrono::steady_clock::now();
+    consumer.stopAndJoin();
+    const auto stopMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - stopT0)
+                            .count();
+    EXPECT_EQ(sum.load(), 210);
+    EXPECT_LT(stopMs, 100);
 }
 
 } // namespace

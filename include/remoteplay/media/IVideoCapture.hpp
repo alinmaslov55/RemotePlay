@@ -6,6 +6,7 @@
 #include "remoteplay/core/NativeHandles.hpp"
 
 #include <cstdint>
+#include <optional>
 
 namespace remoteplay::media {
 
@@ -29,7 +30,8 @@ public:
                                                   const VideoCaptureConfig& config) = 0;
 
     /// Waits up to timeoutUs for the next GPU desktop surface without copying to system RAM.
-    [[nodiscard]] virtual core::Result<core::GpuVideoFrame>
+    /// Returns std::nullopt on normal idle timeout (zero heap allocations); Error on failure.
+    [[nodiscard]] virtual core::Result<std::optional<core::GpuVideoFrame>>
     acquireFrame(std::uint32_t timeoutUs) = 0;
 
     /// Releases the currently acquired frame back to the OS compositor.

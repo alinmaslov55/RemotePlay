@@ -12,6 +12,13 @@ if(WIN32)
     )
 endif()
 
+# Strip RP_LOG_TRACE at compile time in Release builds (0 instructions, 0 icache footprint)
+target_compile_definitions(
+    rp_perf_flags
+    INTERFACE
+        $<$<CONFIG:Release>:RP_COMPILE_MIN_LOG_LEVEL=1>
+)
+
 if(MSVC)
     # Enable AVX2/SSE4.2 optimizations in optimized builds
     target_compile_options(

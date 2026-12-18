@@ -9,6 +9,12 @@
 #include <format>
 #include <string_view>
 
+// Compile-time minimum log level (0=Trace, 1=Debug, 2=Info, 3=Warn, 4=Error, 5=Critical, 6=Off).
+// Levels below RP_COMPILE_MIN_LOG_LEVEL compile out to zero instructions.
+#ifndef RP_COMPILE_MIN_LOG_LEVEL
+#define RP_COMPILE_MIN_LOG_LEVEL 0
+#endif
+
 namespace remoteplay::core {
 
 enum class LogLevel : std::uint8_t {
@@ -68,21 +74,35 @@ namespace detail {
 /// Cache-line-aligned atomic log level for ~1 ns zero-allocation fast-path filtering.
 alignas(64) extern std::atomic<LogLevel> g_logFilterLevel;
 
-/// Submits a pre-formatted message to the non-blocking async logger.
-void submitLogMessage(LogLevel level, LogCategory category, std::string_view message) noexcept;
+/// Submits a single pre-formatted "[Category] message" view to the non-blocking async logger.
+void submitLogMessage(LogLevel level, std::string_view formattedMessage) noexcept;
 
 template <typename... Args>
 inline void formatAndSubmitLog(LogLevel level, LogCategory category,
                                std::format_string<Args...> fmt, Args&&... args) noexcept {
-    constexpr std::size_t kStackBufferSize = 512;
+    constexpr std::size_t kStackBufferSize = 576;
     char stackBuf[kStackBufferSize];
+
+    // Write "[Category] " directly into stackBuf to avoid a second intermediate copy.
+    const auto catName = logCategoryName(category);
+    std::size_t prefixLen = 0;
+    stackBuf[prefixLen++] = '[';
+    for (const char c : catName) {
+        if (prefixLen + 4 >= kStackBufferSize) {
+            break;
+        }
+        stackBuf[prefixLen++] = c;
+    }
+    stackBuf[prefixLen++] = ']';
+    stackBuf[prefixLen++] = ' ';
+
     try {
-        const auto result =
-            std::format_to_n(stackBuf, kStackBufferSize, fmt, std::forward<Args>(args)...);
-        const auto len = static_cast<std::size_t>(result.out - stackBuf);
-        submitLogMessage(level, category, std::string_view(stackBuf, len));
+        const auto result = std::format_to_n(stackBuf + prefixLen, kStackBufferSize - prefixLen,
+                                             fmt, std::forward<Args>(args)...);
+        const auto totalLen = static_cast<std::size_t>(result.out - stackBuf);
+        submitLogMessage(level, std::string_view(stackBuf, totalLen));
     } catch (...) {
-        submitLogMessage(level, category, "<log format error>");
+        submitLogMessage(level, "[Core] <log format error>");
     }
 }
 
@@ -105,15 +125,44 @@ inline void formatAndSubmitLog(LogLevel level, LogCategory category,
         }                                                                                          \
     } while (false)
 
+#if RP_COMPILE_MIN_LOG_LEVEL <= 0
 #define RP_LOG_TRACE(category, ...)                                                                \
     RP_LOG_IMPL(::remoteplay::core::LogLevel::Trace, category, __VA_ARGS__)
+#else
+#define RP_LOG_TRACE(category, ...) ((void)0)
+#endif
+
+#if RP_COMPILE_MIN_LOG_LEVEL <= 1
 #define RP_LOG_DEBUG(category, ...)                                                                \
     RP_LOG_IMPL(::remoteplay::core::LogLevel::Debug, category, __VA_ARGS__)
+#else
+#define RP_LOG_DEBUG(category, ...) ((void)0)
+#endif
+
+#if RP_COMPILE_MIN_LOG_LEVEL <= 2
 #define RP_LOG_INFO(category, ...)                                                                 \
     RP_LOG_IMPL(::remoteplay::core::LogLevel::Info, category, __VA_ARGS__)
+#else
+#define RP_LOG_INFO(category, ...) ((void)0)
+#endif
+
+#if RP_COMPILE_MIN_LOG_LEVEL <= 3
 #define RP_LOG_WARN(category, ...)                                                                 \
     RP_LOG_IMPL(::remoteplay::core::LogLevel::Warn, category, __VA_ARGS__)
+#else
+#define RP_LOG_WARN(category, ...) ((void)0)
+#endif
+
+#if RP_COMPILE_MIN_LOG_LEVEL <= 4
 #define RP_LOG_ERROR(category, ...)                                                                \
     RP_LOG_IMPL(::remoteplay::core::LogLevel::Error, category, __VA_ARGS__)
+#else
+#define RP_LOG_ERROR(category, ...) ((void)0)
+#endif
+
+#if RP_COMPILE_MIN_LOG_LEVEL <= 5
 #define RP_LOG_CRITICAL(category, ...)                                                             \
     RP_LOG_IMPL(::remoteplay::core::LogLevel::Critical, category, __VA_ARGS__)
+#else
+#define RP_LOG_CRITICAL(category, ...) ((void)0)
+#endif

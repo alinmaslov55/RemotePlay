@@ -2,11 +2,11 @@
 
 #include "remoteplay/core/Error.hpp"
 #include "remoteplay/core/FrameTypes.hpp"
+#include "remoteplay/core/FunctionRef.hpp"
 #include "remoteplay/core/MediaTypes.hpp"
 #include "remoteplay/core/NativeHandles.hpp"
 
 #include <cstdint>
-#include <functional>
 #include <optional>
 
 namespace remoteplay::media {
@@ -29,7 +29,7 @@ struct EncodeHints {
     std::optional<std::uint64_t> invalidateFrameIndex{};
 };
 
-using EncodedPacketCallback = std::function<void(const core::EncodedVideoPacket&)>;
+using EncodedPacketCallback = core::FunctionRef<void(const core::EncodedVideoPacket&)>;
 
 /// Platform-independent zero-copy hardware video encoder interface (NVENC / AMF / QSV / VA-API).
 class IVideoEncoder {
@@ -48,7 +48,7 @@ public:
 
     [[nodiscard]] virtual core::Status encode(const core::GpuVideoFrame& frame,
                                               const EncodeHints& hints,
-                                              const EncodedPacketCallback& onPacket) = 0;
+                                              EncodedPacketCallback onPacket) = 0;
 
     [[nodiscard]] virtual core::Status reconfigure(const core::VideoProfile& profile) = 0;
     virtual void requestIdr() noexcept = 0;

@@ -24,8 +24,8 @@ public:
                             const media::VideoCaptureConfig&) override {
         return {};
     }
-    core::Result<core::GpuVideoFrame> acquireFrame(std::uint32_t) override {
-        return core::GpuVideoFrame{};
+    core::Result<std::optional<core::GpuVideoFrame>> acquireFrame(std::uint32_t) override {
+        return std::optional<core::GpuVideoFrame>{std::nullopt};
     }
     void releaseFrame() noexcept override {}
     core::CursorMetadata latestCursor() const noexcept override {
@@ -46,7 +46,7 @@ public:
         return {.supportsHevc = true, .supports444 = true, .supportsBitExactLossless = true};
     }
     core::Status encode(const core::GpuVideoFrame&, const media::EncodeHints&,
-                        const media::EncodedPacketCallback&) override {
+                        media::EncodedPacketCallback) override {
         return {};
     }
     core::Status reconfigure(const core::VideoProfile&) override {
@@ -66,8 +66,7 @@ public:
     media::DecoderCapabilities capabilities() const noexcept override {
         return {.supportsHevc = true, .supports444 = true, .supportsBitExactLossless = true};
     }
-    core::Status decode(const core::EncodedVideoPacket&,
-                        const media::DecodedFrameCallback&) override {
+    core::Status decode(const core::EncodedVideoPacket&, media::DecodedFrameCallback) override {
         return {};
     }
     void reset() noexcept override {}
