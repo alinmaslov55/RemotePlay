@@ -10,7 +10,17 @@
 
 namespace remoteplay::media {
 
+/// Hardware video decode backend family.
+enum class DecoderBackend : std::uint8_t {
+    Auto = 0,  ///< Automatically select best zero-copy HW backend for device + chroma
+    D3D11VA,   ///< Direct3D 11 Video Acceleration (AV_PIX_FMT_D3D11, zero extra copy)
+    D3D12VA,   ///< Direct3D 12 Video Acceleration (AV_PIX_FMT_D3D12 + ID3D12Fence)
+    NvdecCuda, ///< NVIDIA NVDEC via CUDA -> D3D11 VRAM interop (4:4:4 & lossless on Windows)
+};
+
 struct DecoderCapabilities {
+    DecoderBackend activeBackend{DecoderBackend::Auto};
+    bool isHardwareAccelerated{false};
     bool supportsH264{false};
     bool supportsHevc{false};
     bool supportsAv1{false};

@@ -2,7 +2,7 @@
 
 > **Baseline Architecture Reference:** [RemotePlay_Project_Architecture.md](RemotePlay_Project_Architecture.md)  
 > **Document Type:** Engineering Requirements Analysis & Feature Backlog  
-> **Project Status:** Active (`9 / 54` features implemented — Phase 0 complete; Phase 1 `CAP-001`, `CAP-003`, `ENC-001`, `ENC-002` complete)  
+> **Project Status:** Active (`10 / 54` features implemented — Phase 0 complete; Phase 1 `CAP-001`, `CAP-003`, `ENC-001`, `ENC-002`, `DEC-001` complete)  
 > **Primary Platform:** Windows-first (C++20/23, SDL3 + Dear ImGui, Direct3D 11/12, FFmpeg + Direct NVENC), cross-platform-ready interfaces for Linux & macOS
 
 ---
@@ -198,7 +198,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `ENC-003` | AMD AMF Zero-Copy Hardware Encoder (H.264/HEVC/AV1, 10-bit) | Host | Phase 3 | P1 | `ENC-001`, `CAP-003` | `Not Started` |
 | `ENC-004` | Intel QuickSync / oneVPL Zero-Copy Hardware Encoder | Host | Phase 3 | P1 | `ENC-001`, `CAP-003` | `Not Started` |
 | `ENC-005` | Dynamic Rate Control, Intra-Refresh & Zero-Degradation Quality Guard | Host | Phase 3 | P0 | `ENC-001`, `ENC-002`, `NET-002` | `Not Started` |
-| `DEC-001` | Hardware Video Decoder Abstraction & D3D11VA/NVDEC Zero-Copy Decode | Guest | Phase 1 | P0 | `FND-002`, `FND-004`, `ENC-001` | `Not Started` |
+| `DEC-001` | Hardware Video Decoder Abstraction & D3D11VA/NVDEC Zero-Copy Decode | Guest | Phase 1 | P0 | `FND-002`, `FND-004`, `ENC-001` | `Done` |
 | `DEC-002` | 4:4:4 Chroma, 10-Bit Color Depth & HDR10 Passthrough Decode Pipeline | Guest | Phase 1 | P0 | `DEC-001` | `Not Started` |
 | `DEC-003` | Ultra-Low-Latency Direct3D 11/12 Flip-Model Zero-Copy Renderer | Guest | Phase 1 | P0 | `DEC-001` | `Not Started` |
 | `DEC-004` | 1:1 Pixel-Perfect Scaling, VRR/Tearing Present & Hardware Cursor Overlay | Guest | Phase 3 | P0 | `DEC-002`, `DEC-003` | `Not Started` |
@@ -541,7 +541,7 @@ flowchart TD
 ### Domain `DEC` — Guest Hardware Decoding & Zero-Copy Rendering
 
 #### `DEC-001` — Hardware Video Decoder Abstraction & D3D11VA / DXVA2 / NVDEC Zero-Copy Decoder
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Guest` | **Phase:** `Phase 1` | **Priority:** `P0`
 - **Dependencies:** `FND-002`, `FND-004`, `ENC-001`
 - **What Needs to Be Done:**

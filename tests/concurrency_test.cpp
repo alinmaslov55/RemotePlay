@@ -153,15 +153,19 @@ TEST(ConcurrencyTest, TripleBufferMailboxLatestFrameWinsAndZeroAllocations) {
     });
 
     std::uint64_t lastSeen = 0;
-    while (!done.load(std::memory_order_acquire) || liveBox.tryAcquireLatest()) {
+    auto consumeLatest = [&]() {
         if (liveBox.tryAcquireLatest()) {
             const auto current = liveBox.readSlot();
             ASSERT_GT(current.id, lastSeen);
             ASSERT_EQ(current.tsUs, static_cast<std::int64_t>(current.id * 10));
             lastSeen = current.id;
         }
+    };
+    while (!done.load(std::memory_order_acquire)) {
+        consumeLatest();
     }
     producer.join();
+    consumeLatest();
     EXPECT_EQ(lastSeen, 200000U);
 }
 
