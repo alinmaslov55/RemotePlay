@@ -15,7 +15,7 @@ set(
 )
 
 if(WIN32)
-    list(APPEND RP_TEST_SOURCES dxgi_capture_test.cpp)
+    list(APPEND RP_TEST_SOURCES dxgi_capture_test.cpp gpu_csc_test.cpp)
 endif()
 
 add_executable(rp_tests ${RP_TEST_SOURCES})

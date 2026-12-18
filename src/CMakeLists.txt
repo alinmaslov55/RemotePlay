@@ -54,12 +54,54 @@ target_link_libraries(
 
 # 4. rp_media (depends on: rp_core)
 set(RP_MEDIA_SOURCES media/MediaStub.cpp)
+set(RP_GENERATED_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
 if(WIN32)
+    find_program(
+        RP_FXC_EXECUTABLE
+        NAMES fxc fxc.exe
+        HINTS "$ENV{WindowsSdkDir}bin/$ENV{WindowsSDKVersion}x64"
+        REQUIRED
+    )
+    file(MAKE_DIRECTORY "${RP_GENERATED_SHADER_DIR}")
+
+    set(RP_SHADER_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/platform/windows/shaders")
+    set(RP_SHADER_COMMON "${RP_SHADER_SRC_DIR}/CscCommon.hlsli")
+
+    function(rp_compile_hlsl_cs hlsl_name entry_point var_name out_header_var scale_flag)
+        set(src_path "${RP_SHADER_SRC_DIR}/${hlsl_name}")
+        set(out_path "${RP_GENERATED_SHADER_DIR}/${out_header_var}")
+        add_custom_command(
+            OUTPUT "${out_path}"
+            COMMAND
+                "${RP_FXC_EXECUTABLE}" /nologo /T cs_5_0 /O3
+                "/DRP_CSC_ENABLE_SCALING=${scale_flag}"
+                /E "${entry_point}" /Vn "${var_name}"
+                /Fh "${out_path}" "${src_path}"
+            DEPENDS "${src_path}" "${RP_SHADER_COMMON}"
+            COMMENT "Compiling HLSL compute shader ${hlsl_name} (${entry_point}, scale=${scale_flag})"
+            VERBATIM
+        )
+    endfunction()
+
+    rp_compile_hlsl_cs("CscToPacked444.hlsl" "CS_RgbToPacked444" "g_csRgbToPacked444_1to1" "CscToPacked444_1to1_cs.h" 0)
+    rp_compile_hlsl_cs("CscToPacked444.hlsl" "CS_RgbToPacked444" "g_csRgbToPacked444_Scaled" "CscToPacked444_Scaled_cs.h" 1)
+    rp_compile_hlsl_cs("CscToPlanar444.hlsl" "CS_RgbToPlanar444" "g_csRgbToPlanar444_1to1" "CscToPlanar444_1to1_cs.h" 0)
+    rp_compile_hlsl_cs("CscToPlanar444.hlsl" "CS_RgbToPlanar444" "g_csRgbToPlanar444_Scaled" "CscToPlanar444_Scaled_cs.h" 1)
+    rp_compile_hlsl_cs("CscTo420.hlsl" "CS_RgbToSemiPlanar420" "g_csRgbToSemiPlanar420_1to1" "CscTo420_1to1_cs.h" 0)
+    rp_compile_hlsl_cs("CscTo420.hlsl" "CS_RgbToSemiPlanar420" "g_csRgbToSemiPlanar420_Scaled" "CscTo420_Scaled_cs.h" 1)
+
     list(
         APPEND
         RP_MEDIA_SOURCES
+        platform/windows/D3D11GpuColorProcessor.cpp
         platform/windows/DxgiDesktopDuplication.cpp
         platform/windows/DxgiGpuContext.cpp
+        "${RP_GENERATED_SHADER_DIR}/CscToPacked444_1to1_cs.h"
+        "${RP_GENERATED_SHADER_DIR}/CscToPacked444_Scaled_cs.h"
+        "${RP_GENERATED_SHADER_DIR}/CscToPlanar444_1to1_cs.h"
+        "${RP_GENERATED_SHADER_DIR}/CscToPlanar444_Scaled_cs.h"
+        "${RP_GENERATED_SHADER_DIR}/CscTo420_1to1_cs.h"
+        "${RP_GENERATED_SHADER_DIR}/CscTo420_Scaled_cs.h"
     )
 endif()
 
@@ -77,6 +119,7 @@ target_link_libraries(
         ${FFMPEG_LIBRARIES}
 )
 if(WIN32)
+    target_include_directories(rp_media PRIVATE "${RP_GENERATED_SHADER_DIR}")
     target_link_libraries(rp_media PRIVATE d3d11 dxgi)
 endif()
 

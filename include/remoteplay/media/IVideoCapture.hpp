@@ -15,8 +15,7 @@ struct VideoCaptureConfig {
     bool captureCursorMetadata{true};
     bool excludeSelfWindows{true};
     bool useInternalTextureRing{
-        true
-    }; ///< True: GPU-only copy to 3-slot VRAM ring & release DWM immediately
+        true}; ///< True: GPU-only copy to 3-slot VRAM ring & release DWM immediately
 };
 
 /// Platform-independent zero-copy screen capture interface (DXGI / WGC / PipeWire / SCK).
