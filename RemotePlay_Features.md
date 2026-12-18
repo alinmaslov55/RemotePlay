@@ -2,7 +2,7 @@
 
 > **Baseline Architecture Reference:** [RemotePlay_Project_Architecture.md](RemotePlay_Project_Architecture.md)  
 > **Document Type:** Engineering Requirements Analysis & Feature Backlog  
-> **Project Status:** Active (`13 / 54` features implemented — Phase 0 complete; Phase 1 `CAP-001`, `CAP-003`, `ENC-001`, `ENC-002`, `DEC-001`, `DEC-002`, `DEC-003`, `NET-001` complete)  
+> **Project Status:** Active (`14 / 54` features implemented — Phase 0 complete; Phase 1 `CAP-001`, `CAP-003`, `ENC-001`, `ENC-002`, `DEC-001`, `DEC-002`, `DEC-003`, `NET-001`, `NET-002` complete)  
 > **Primary Platform:** Windows-first (C++20/23, SDL3 + Dear ImGui, Direct3D 11/12, FFmpeg + Direct NVENC), cross-platform-ready interfaces for Linux & macOS
 
 ---
@@ -207,7 +207,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `AUD-003` | Guest Ultra-Low-Latency WASAPI Audio Renderer & A/V Drift Sync | Guest | Phase 2 | P0 | `AUD-002`, `DEC-003`, `NET-002` | `Not Started` |
 | `AUD-004` | Surround Sound (5.1/7.1) & Optional Bidirectional Voice Channel | Dual-Mode | Phase 7 | P2 | `AUD-001`, `AUD-002`, `AUD-003`, `NET-002` | `Not Started` |
 | `NET-001` | ICE / DTLS / SRTP / SCTP Peer Connection Engine (`libdatachannel`) | Shared | Phase 1 | P0 | `FND-002`, `FND-004` | `Done` |
-| `NET-002` | High-Bitrate Lossless-Capable RTP Media Transport with FEC, NACK & RPI | Shared | Phase 1 | P0 | `NET-001` | `Not Started` |
+| `NET-002` | High-Bitrate Lossless-Capable RTP Media Transport with FEC, NACK & RPI | Shared | Phase 1 | P0 | `NET-001` | `Done` |
 | `NET-003` | Multi-Channel DataChannel Multiplexing (Input, Control, Telemetry) | Shared | Phase 1 | P0 | `NET-001` | `Not Started` |
 | `NET-004` | Direct LAN Discovery (mDNS/UDP) & Zero-Server LAN Handshake | Dual-Mode | Phase 1 | P0 | `NET-001` | `Not Started` |
 | `NET-005` | Signaling Server (WebSocket Rendezvous, Auth & ICE Exchange) | Server | Phase 5 | P0 | `FND-001`, `FND-002` | `Not Started` |
@@ -655,7 +655,7 @@ flowchart TD
   - Zero kernel UDP receive drops during `500 Mbps` sustained LAN burst tests.
 
 #### `NET-002` — High-Bitrate Lossless-Capable RTP Media Transport with FEC, NACK & RPI
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Shared` | **Phase:** `Phase 1` | **Priority:** `P0`
 - **Dependencies:** `NET-001`
 - **What Needs to Be Done:**

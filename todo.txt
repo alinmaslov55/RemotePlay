@@ -2,3 +2,4 @@ RemotePlay — Follow-Up TODOs
 =============================
 
 [ ] CAP-001: Tighten tests/dxgi_capture_test.cpp to pump 30 actual changing frames (via a tiny temporary animated SDL3/Win32 window) so we measure the true active AcquireNextFrame + CopyResource + ReleaseFrame latency on the 2560x1600 display (and test live HDR + Fullscreen Exclusive game capture manually).
+[ ] ENC-002 / DEC-001: Re-run NvencEncoderTest.LatencyAndZeroAlloc_1080p_And_4K_DirectBgraBypass and HwDecoderTest.NvdecCuda_Latency_1080p_And_4K_Hevc444 on AC power (P0 GPU clocks) or widen CTest unit-test bounds for laptop P4 clocks (592 MHz) while keeping strict <= 2.0 ms / <= 4.0 ms latency gates in rp_benchmarks / TEL-003.

@@ -30,7 +30,12 @@ if(WIN32)
 endif()
 
 # 2. rp_protocol (zero-dependency binary wire protocol shared by Host, Guest & Signaling)
-add_library(rp_protocol STATIC protocol/ProtocolStub.cpp)
+add_library(
+    rp_protocol
+    STATIC
+        protocol/ProtocolStub.cpp
+        protocol/ReedSolomonFec.cpp
+)
 add_library(RemotePlay::Protocol ALIAS rp_protocol)
 target_include_directories(rp_protocol PUBLIC "${RP_INCLUDE_DIR}")
 target_link_libraries(
@@ -157,9 +162,13 @@ endif()
 add_library(
     rp_network
     STATIC
+        network/DelayGradientBwe.cpp
         network/NetworkRuntime.cpp
         network/NetworkStub.cpp
+        network/PacketPacer.cpp
         network/PeerConnection.cpp
+        network/QosDscp.cpp
+        network/RtpMediaTransport.cpp
         network/SocketTuning.cpp
 )
 add_library(RemotePlay::Network ALIAS rp_network)

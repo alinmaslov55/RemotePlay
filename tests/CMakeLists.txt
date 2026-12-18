@@ -11,6 +11,7 @@ set(
     logging_test.cpp
     mock_pipeline_test.cpp
     peer_connection_test.cpp
+    rtp_media_transport_test.cpp
     single_instance_test.cpp
     smoke_test.cpp
     test_alloc_tracker.cpp
@@ -43,6 +44,7 @@ target_link_libraries(
         GTest::gmock_main
         GTest::gmock
         GTest::gtest
+        libSRTP::srtp2
         RemotePlay::Core
         RemotePlay::Protocol
         RemotePlay::Security

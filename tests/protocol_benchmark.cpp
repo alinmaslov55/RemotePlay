@@ -1,6 +1,7 @@
 #include "remoteplay/core/Ids.hpp"
 #include "remoteplay/core/MemoryPool.hpp"
 #include "remoteplay/core/Permissions.hpp"
+#include "remoteplay/protocol/ReedSolomonFec.hpp"
 
 #include <array>
 #include <benchmark/benchmark.h>
@@ -97,10 +98,85 @@ void bmFecXorShardThroughput(benchmark::State& state) {
                             static_cast<std::int64_t>(kDataShards * kMtuShardBytes));
 }
 
+void bmCauchyRsFecEncode32x6(benchmark::State& state) {
+    constexpr std::size_t kData = 32U;
+    constexpr std::size_t kParity = 6U;
+    constexpr std::size_t kShardLen = 1352U;
+
+    std::array<std::array<std::byte, kShardLen>, kData> dataStorage{};
+    std::array<std::array<std::byte, kShardLen>, kParity> parityStorage{};
+    std::array<std::span<const std::byte>, kData> dataViews{};
+    std::array<std::span<std::byte>, kParity> parityViews{};
+
+    for (std::size_t s = 0; s < kData; ++s) {
+        for (std::size_t i = 0; i < kShardLen; ++i) {
+            dataStorage[s][i] = static_cast<std::byte>((s * 37U + i * 13U) & 0xFFU);
+        }
+        dataViews[s] = dataStorage[s];
+    }
+    for (std::size_t p = 0; p < kParity; ++p) {
+        parityViews[p] = parityStorage[p];
+    }
+
+    for (auto _ : state) {
+        auto status = remoteplay::protocol::CauchyReedSolomon::encodeParity(dataViews, parityViews,
+                                                                            kShardLen);
+        benchmark::DoNotOptimize(status);
+        benchmark::DoNotOptimize(parityStorage[0].data());
+    }
+    state.SetBytesProcessed(static_cast<std::int64_t>(state.iterations()) *
+                            static_cast<std::int64_t>(kData * kShardLen));
+}
+
+void bmCauchyRsFecDecode32x6(benchmark::State& state) {
+    constexpr std::size_t kData = 32U;
+    constexpr std::size_t kParity = 6U;
+    constexpr std::size_t kTotal = kData + kParity;
+    constexpr std::size_t kShardLen = 1352U;
+
+    std::array<std::array<std::byte, kShardLen>, kTotal> shards{};
+    std::array<std::span<const std::byte>, kData> dataViews{};
+    std::array<std::span<std::byte>, kParity> parityViews{};
+    std::array<std::span<std::byte>, kTotal> allViews{};
+
+    for (std::size_t s = 0; s < kData; ++s) {
+        for (std::size_t i = 0; i < kShardLen; ++i) {
+            shards[s][i] = static_cast<std::byte>((s * 53U + i * 7U) & 0xFFU);
+        }
+        dataViews[s] = shards[s];
+    }
+    for (std::size_t p = 0; p < kParity; ++p) {
+        parityViews[p] = shards[kData + p];
+    }
+    (void)remoteplay::protocol::CauchyReedSolomon::encodeParity(dataViews, parityViews, kShardLen);
+    for (std::size_t i = 0; i < kTotal; ++i) {
+        allViews[i] = shards[i];
+    }
+
+    std::array<bool, kTotal> present{};
+    present.fill(true);
+    present[2] = false;
+    present[11] = false;
+    present[19] = false;
+    present[31] = false;
+
+    for (auto _ : state) {
+        auto status = remoteplay::protocol::CauchyReedSolomon::decodeMissing(
+            allViews, present, static_cast<std::uint8_t>(kData), static_cast<std::uint8_t>(kParity),
+            kShardLen);
+        benchmark::DoNotOptimize(status);
+        benchmark::DoNotOptimize(shards[2].data());
+    }
+    state.SetBytesProcessed(static_cast<std::int64_t>(state.iterations()) *
+                            static_cast<std::int64_t>(kData * kShardLen));
+}
+
 BENCHMARK(bmBinaryInputPackUnpack);
 BENCHMARK(bmDeviceIdHexRoundTrip);
 BENCHMARK(bmPermissionBitmaskCheck);
 BENCHMARK(bmSharedPoolFanOut3Guests);
 BENCHMARK(bmFecXorShardThroughput);
+BENCHMARK(bmCauchyRsFecEncode32x6);
+BENCHMARK(bmCauchyRsFecDecode32x6);
 
 } // namespace
