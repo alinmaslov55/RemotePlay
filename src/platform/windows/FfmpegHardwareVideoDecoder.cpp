@@ -1,4 +1,5 @@
 #include "remoteplay/core/Logging.hpp"
+#include "remoteplay/media/BitstreamMetadata.hpp"
 #include "remoteplay/media/VideoDecoderFactory.hpp"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 // clang-format off
@@ -80,6 +82,8 @@ constexpr unsigned int kCuStreamNonBlocking = 1U;
         return "D3D12VA";
     case DecoderBackend::NvdecCuda:
         return "NvdecCuda";
+    case DecoderBackend::SoftwareSimd:
+        return "SoftwareSimd";
     }
     return "Unknown";
 }
@@ -299,6 +303,8 @@ void probeNvidiaCuvidCaps(IDXGIAdapter* adapter, DecoderCapabilities& outCaps) n
     const auto hevc_444_10 = query(cudaVideoCodec_HEVC, cudaVideoChromaFormat_444, 2U);
     const auto av1_420_8 = query(cudaVideoCodec_AV1, cudaVideoChromaFormat_420, 0U);
     const auto av1_420_10 = query(cudaVideoCodec_AV1, cudaVideoChromaFormat_420, 2U);
+    const auto av1_444_8 = query(cudaVideoCodec_AV1, cudaVideoChromaFormat_444, 0U);
+    const auto av1_444_10 = query(cudaVideoCodec_AV1, cudaVideoChromaFormat_444, 2U);
 
     if (h264_420.bIsSupported != 0U || h264_444.bIsSupported != 0U) {
         outCaps.supportsH264 = true;
@@ -306,16 +312,25 @@ void probeNvidiaCuvidCaps(IDXGIAdapter* adapter, DecoderCapabilities& outCaps) n
     if (hevc_420_8.bIsSupported != 0U || hevc_444_8.bIsSupported != 0U) {
         outCaps.supportsHevc = true;
     }
-    if (av1_420_8.bIsSupported != 0U || av1_420_10.bIsSupported != 0U) {
+    if (av1_420_8.bIsSupported != 0U || av1_420_10.bIsSupported != 0U ||
+        av1_444_8.bIsSupported != 0U || av1_444_10.bIsSupported != 0U) {
         outCaps.supportsAv1 = true;
     }
-    if (h264_444.bIsSupported != 0U || hevc_444_8.bIsSupported != 0U ||
-        hevc_444_10.bIsSupported != 0U) {
+    if (h264_444.bIsSupported != 0U) {
+        outCaps.supportsH264_444 = true;
+    }
+    if (hevc_444_8.bIsSupported != 0U || hevc_444_10.bIsSupported != 0U) {
+        outCaps.supportsHevc_444 = true;
+    }
+    if (av1_444_8.bIsSupported != 0U || av1_444_10.bIsSupported != 0U) {
+        outCaps.supportsAv1_444 = true;
+    }
+    if (outCaps.supportsH264_444 || outCaps.supportsHevc_444 || outCaps.supportsAv1_444) {
         outCaps.supports444 = true;
         outCaps.supportsBitExactLossless = true;
     }
     if (hevc_420_10.bIsSupported != 0U || hevc_444_10.bIsSupported != 0U ||
-        av1_420_10.bIsSupported != 0U) {
+        av1_420_10.bIsSupported != 0U || av1_444_10.bIsSupported != 0U) {
         outCaps.supports10Bit = true;
     }
 
@@ -383,6 +398,20 @@ void probeD3D11VideoCaps(ID3D11Device* device, DecoderCapabilities& outCaps) noe
                 p010Supported == TRUE) {
                 outCaps.supports10Bit = true;
             }
+        } else if (IsEqualGUID(profile, D3D11_DECODER_PROFILE_AV1_VLD_PROFILE1)) {
+            BOOL ayuvOk = FALSE;
+            BOOL y410Ok = FALSE;
+            (void)videoDev->CheckVideoDecoderFormat(&profile, DXGI_FORMAT_AYUV, &ayuvOk);
+            (void)videoDev->CheckVideoDecoderFormat(&profile, DXGI_FORMAT_Y410, &y410Ok);
+            if (ayuvOk == TRUE || y410Ok == TRUE) {
+                outCaps.supportsAv1 = true;
+                outCaps.supportsAv1_444 = true;
+                outCaps.supports444 = true;
+                outCaps.isHardwareAccelerated = true;
+                if (y410Ok == TRUE) {
+                    outCaps.supports10Bit = true;
+                }
+            }
         }
     }
 }
@@ -420,8 +449,7 @@ void freeCudaHwDeviceContext(AVHWDeviceContext* ctx) noexcept {
 
 class FfmpegHardwareVideoDecoder final : public IVideoDecoder {
 public:
-    explicit FfmpegHardwareVideoDecoder(DecoderBackend preferredBackend)
-        : preferredBackend_(preferredBackend) {}
+    explicit FfmpegHardwareVideoDecoder(const DecoderOptions& options) : options_(options) {}
 
     ~FfmpegHardwareVideoDecoder() override {
         shutdown();
@@ -444,6 +472,7 @@ public:
         gpuDevice_ = gpuDevice;
         codec_ = codec;
         colorSpace_ = colorSpace;
+        latchedColorSpace_ = colorSpace;
 
         auto capsRes = probeDecoderCapabilities(gpuDevice_);
         if (capsRes.has_value()) {
@@ -472,16 +501,54 @@ public:
         const bool wants444 = (colorSpace_.chroma == core::ChromaSubsampling::Yuv444 ||
                                colorSpace_.chroma == core::ChromaSubsampling::Rgb);
 
-        if (preferredBackend_ == DecoderBackend::Auto) {
+        const auto codecSupportsHw444 = [&]() noexcept -> bool {
+            switch (codec_) {
+            case core::VideoCodec::H264:
+                return capabilities_.supportsH264_444;
+            case core::VideoCodec::Hevc:
+                return capabilities_.supportsHevc_444;
+            case core::VideoCodec::Av1:
+                return capabilities_.supportsAv1_444;
+            }
+            return false;
+        };
+
+        std::string fallbackReason;
+        if (options_.preferredBackend == DecoderBackend::SoftwareSimd) {
+            if (!options_.allowSoftwareFallback) {
+                shutdown();
+                return core::makeError(
+                    core::ErrorCode::Unsupported,
+                    "SoftwareSimd backend requires DecoderOptions::allowSoftwareFallback = true");
+            }
+            activeBackend_ = DecoderBackend::SoftwareSimd;
+            fallbackReason = "Explicitly configured for multi-threaded SIMD software decode";
+        } else if (options_.preferredBackend == DecoderBackend::Auto) {
             if (gpuDevice_.backend == core::GpuBackend::D3D12) {
                 activeBackend_ = DecoderBackend::D3D12VA;
-            } else if (vendorId == kVendorNvidia && wants444) {
-                activeBackend_ = DecoderBackend::NvdecCuda;
+            } else if (wants444) {
+                if (vendorId == kVendorNvidia && codecSupportsHw444()) {
+                    activeBackend_ = DecoderBackend::NvdecCuda;
+                } else if (codecSupportsHw444()) {
+                    activeBackend_ = DecoderBackend::D3D11VA;
+                } else if (options_.allowSoftwareFallback) {
+                    activeBackend_ = DecoderBackend::SoftwareSimd;
+                    fallbackReason =
+                        "4:4:4 hardware decode is unavailable for this codec on the Guest GPU; "
+                        "using explicit opt-in multi-threaded SIMD software fallback (higher CPU "
+                        "usage and decode latency)";
+                } else {
+                    shutdown();
+                    return core::makeError(
+                        core::ErrorCode::Unsupported,
+                        "Guest GPU lacks 4:4:4 hardware decode for requested codec "
+                        "(enable allowSoftwareFallback to use multi-threaded SIMD CPU decode)");
+                }
             } else {
                 activeBackend_ = DecoderBackend::D3D11VA;
             }
         } else {
-            activeBackend_ = preferredBackend_;
+            activeBackend_ = options_.preferredBackend;
         }
 
         if (activeBackend_ == DecoderBackend::D3D12VA &&
@@ -491,11 +558,13 @@ public:
                                    "D3D12VA backend requires a D3D12 GPU device");
         }
         if ((activeBackend_ == DecoderBackend::D3D11VA ||
-             activeBackend_ == DecoderBackend::NvdecCuda) &&
+             activeBackend_ == DecoderBackend::NvdecCuda ||
+             activeBackend_ == DecoderBackend::SoftwareSimd) &&
             gpuDevice_.backend != core::GpuBackend::D3D11) {
             shutdown();
-            return core::makeError(core::ErrorCode::InvalidArgument,
-                                   "D3D11VA/NvdecCuda backends require a D3D11 GPU device");
+            return core::makeError(
+                core::ErrorCode::InvalidArgument,
+                "D3D11VA/NvdecCuda/SoftwareSimd backends require a D3D11 GPU device");
         }
         if (activeBackend_ == DecoderBackend::NvdecCuda && vendorId != kVendorNvidia) {
             shutdown();
@@ -504,30 +573,41 @@ public:
         }
 
         // Fail fast if NVIDIA NVDEC silicon does not support the exact (codec, chroma, bitDepth)
-        // profile (e.g., NVIDIA NVDEC supports HEVC 4:4:4 8/10-bit & lossless, not H.264 4:4:4).
+        // profile (or fall back to SoftwareSimd if explicitly opted in).
         if (activeBackend_ == DecoderBackend::NvdecCuda) {
             if (auto capCheck = verifyNvidiaCuvidProfileSupported(d3d11Adapter.Get());
                 !capCheck.has_value()) {
-                shutdown();
-                return capCheck;
+                if (options_.allowSoftwareFallback) {
+                    activeBackend_ = DecoderBackend::SoftwareSimd;
+                    fallbackReason =
+                        "NVDEC silicon lacks hardware decode for this codec/chroma profile; "
+                        "using explicit opt-in multi-threaded SIMD software fallback";
+                } else {
+                    shutdown();
+                    return capCheck;
+                }
             }
         }
 
-        // Build authoritative hardware device context
-        core::Status hwStatus;
-        if (activeBackend_ == DecoderBackend::D3D11VA) {
-            hwStatus = initD3D11VaContext();
-            expectedHwPixFmt_ = AV_PIX_FMT_D3D11;
-        } else if (activeBackend_ == DecoderBackend::D3D12VA) {
-            hwStatus = initD3D12VaContext();
-            expectedHwPixFmt_ = AV_PIX_FMT_D3D12;
+        // Build authoritative hardware device context (skipped for explicit SoftwareSimd)
+        if (activeBackend_ != DecoderBackend::SoftwareSimd) {
+            core::Status hwStatus;
+            if (activeBackend_ == DecoderBackend::D3D11VA) {
+                hwStatus = initD3D11VaContext();
+                expectedHwPixFmt_ = AV_PIX_FMT_D3D11;
+            } else if (activeBackend_ == DecoderBackend::D3D12VA) {
+                hwStatus = initD3D12VaContext();
+                expectedHwPixFmt_ = AV_PIX_FMT_D3D12;
+            } else {
+                hwStatus = initCudaNvdecContext(d3d11Adapter.Get());
+                expectedHwPixFmt_ = AV_PIX_FMT_CUDA;
+            }
+            if (!hwStatus.has_value()) {
+                shutdown();
+                return hwStatus;
+            }
         } else {
-            hwStatus = initCudaNvdecContext(d3d11Adapter.Get());
-            expectedHwPixFmt_ = AV_PIX_FMT_CUDA;
-        }
-        if (!hwStatus.has_value()) {
-            shutdown();
-            return hwStatus;
+            expectedHwPixFmt_ = AV_PIX_FMT_NONE;
         }
 
         const AVCodec* avCodec = ::avcodec_find_decoder(videoCodecToAvId(codec_));
@@ -548,18 +628,31 @@ public:
         if (activeBackend_ != DecoderBackend::D3D12VA) {
             codecCtx_->flags2 |= AV_CODEC_FLAG2_FAST;
         }
-        codecCtx_->thread_count = 1;
-        codecCtx_->thread_type = 0;
         codecCtx_->has_b_frames = 0;
         codecCtx_->delay = 0;
-        codecCtx_->extra_hw_frames = 4;
         codecCtx_->opaque = this;
-        codecCtx_->get_format = &FfmpegHardwareVideoDecoder::selectHwPixelFormat;
-        codecCtx_->hw_device_ctx = ::av_buffer_ref(hwDeviceCtx_);
-        if (codecCtx_->hw_device_ctx == nullptr) {
-            shutdown();
-            return core::makeError(core::ErrorCode::OutOfMemory,
-                                   "av_buffer_ref(hwDeviceCtx_) failed");
+
+        if (activeBackend_ == DecoderBackend::SoftwareSimd) {
+            // Slice-level multi-threading preserves strictly 0-frame buffering lag while utilizing
+            // AVX2/SSE4.2 SIMD across multiple cores. Never use FF_THREAD_FRAME.
+            const std::uint32_t hwThreads =
+                std::max<std::uint32_t>(2U, std::thread::hardware_concurrency());
+            const std::uint32_t requestedThreads =
+                (options_.softwareThreadCount > 0U) ? options_.softwareThreadCount
+                                                    : std::clamp<std::uint32_t>(hwThreads, 2U, 8U);
+            codecCtx_->thread_count = static_cast<int>(requestedThreads);
+            codecCtx_->thread_type = FF_THREAD_SLICE;
+        } else {
+            codecCtx_->thread_count = 1;
+            codecCtx_->thread_type = 0;
+            codecCtx_->extra_hw_frames = 4;
+            codecCtx_->get_format = &FfmpegHardwareVideoDecoder::selectHwPixelFormat;
+            codecCtx_->hw_device_ctx = ::av_buffer_ref(hwDeviceCtx_);
+            if (codecCtx_->hw_device_ctx == nullptr) {
+                shutdown();
+                return core::makeError(core::ErrorCode::OutOfMemory,
+                                       "av_buffer_ref(hwDeviceCtx_) failed");
+            }
         }
 
         const int openErr = ::avcodec_open2(codecCtx_, avCodec, nullptr);
@@ -580,14 +673,25 @@ public:
 
         packetScratch_.reserve(kPacketScratchInitialBytes + AV_INPUT_BUFFER_PADDING_SIZE);
         capabilities_.activeBackend = activeBackend_;
-        capabilities_.isHardwareAccelerated = true;
+        if (activeBackend_ == DecoderBackend::SoftwareSimd) {
+            capabilities_.isHardwareAccelerated = false;
+            capabilities_.softwareFallbackActive = true;
+            capabilities_.telemetryWarning = fallbackReason;
+            RP_LOG_WARN(core::LogCategory::Decode,
+                        "DEC-002 SoftwareSimd fallback active ({} "
+                        "slice threads): {}",
+                        codecCtx_->thread_count, capabilities_.telemetryWarning);
+        } else {
+            capabilities_.isHardwareAccelerated = true;
+            capabilities_.softwareFallbackActive = false;
+            capabilities_.telemetryWarning.clear();
+            RP_LOG_INFO(core::LogCategory::Decode,
+                        "Initialized hardware video decoder (backend={}, codec={}, chroma={}, {}b)",
+                        decoderBackendName(activeBackend_), static_cast<int>(codec_),
+                        static_cast<int>(colorSpace_.chroma),
+                        static_cast<unsigned>(colorSpace_.bitDepth));
+        }
         initialized_ = true;
-
-        RP_LOG_INFO(core::LogCategory::Decode,
-                    "Initialized hardware video decoder (backend={}, codec={}, chroma={}, {}b)",
-                    decoderBackendName(activeBackend_), static_cast<int>(codec_),
-                    static_cast<int>(colorSpace_.chroma),
-                    static_cast<unsigned>(colorSpace_.bitDepth));
         return {};
     }
 
@@ -604,6 +708,16 @@ public:
         if (packet.payload.empty()) {
             return core::makeError(core::ErrorCode::InvalidArgument,
                                    "EncodedVideoPacket payload is empty");
+        }
+
+        // Parse Annex-B SPS/VUI and HDR10 SEI (137/144) metadata with zero heap allocations and
+        // latch it across subsequent P-frames so HDR10 luminance/colorimetry never drops mid-GOP.
+        const ParsedBitstreamColorMetadata parsedMeta =
+            parseBitstreamColorMetadata(codec_, packet.payload);
+        if (parsedMeta.hasVuiColor || parsedMeta.hasFullRangeFlag ||
+            parsedMeta.hasMasteringDisplay || parsedMeta.hasContentLightLevel ||
+            parsedMeta.chroma.has_value() || parsedMeta.bitDepth.has_value()) {
+            latchedColorSpace_ = applyParsedBitstreamColorMetadata(parsedMeta, latchedColorSpace_);
         }
 
         // Copy packet into pre-reserved scratch buffer with AV_INPUT_BUFFER_PADDING_SIZE zeroed
@@ -654,6 +768,7 @@ public:
 
     void shutdown() noexcept override {
         releaseCudaInteropRing();
+        releaseSoftwareUploadRing();
 
         if (avFrame_ != nullptr) {
             ::av_frame_free(&avFrame_);
@@ -678,7 +793,9 @@ public:
         d3d12Device_.Reset();
 
         packetScratch_.clear();
+        swPlaneScratch_.clear();
         gpuDevice_ = {};
+        latchedColorSpace_ = {};
         capabilities_ = {};
         activeBackend_ = DecoderBackend::Auto;
         expectedHwPixFmt_ = AV_PIX_FMT_NONE;
@@ -954,7 +1071,7 @@ private:
                 .width = width,
                 .height = height,
             };
-            outFrame.colorSpace = extractColorSpace(avFrame_, colorSpace_, pixFmt);
+            outFrame.colorSpace = extractColorSpace(avFrame_, latchedColorSpace_, pixFmt);
             outFrame.frameIndex = frameIndex;
             outFrame.captureTimestampUs = captureTsUs;
             onDecodedFrame(outFrame);
@@ -982,7 +1099,7 @@ private:
                 .fence = d3d12Frame->sync_ctx.fence,
                 .value = d3d12Frame->sync_ctx.fence_value,
             };
-            outFrame.colorSpace = extractColorSpace(avFrame_, colorSpace_, pixFmt);
+            outFrame.colorSpace = extractColorSpace(avFrame_, latchedColorSpace_, pixFmt);
             outFrame.frameIndex = frameIndex;
             outFrame.captureTimestampUs = captureTsUs;
             onDecodedFrame(outFrame);
@@ -992,6 +1109,12 @@ private:
         if (avFrame_->format == AV_PIX_FMT_CUDA) {
             return emitCudaInteropFrame(width, height, swFmt, frameIndex, captureTsUs,
                                         onDecodedFrame);
+        }
+
+        if (activeBackend_ == DecoderBackend::SoftwareSimd) {
+            return emitSoftwareUploadFrame(width, height,
+                                           static_cast<AVPixelFormat>(avFrame_->format), frameIndex,
+                                           captureTsUs, onDecodedFrame);
         }
 
         return core::makeError(core::ErrorCode::DecoderError,
@@ -1158,11 +1281,170 @@ private:
             .width = width,
             .height = height,
         };
-        outFrame.colorSpace = extractColorSpace(avFrame_, colorSpace_, interopPixelFormat_);
+        outFrame.colorSpace = extractColorSpace(avFrame_, latchedColorSpace_, interopPixelFormat_);
         outFrame.frameIndex = frameIndex;
         outFrame.captureTimestampUs = captureTsUs;
         onDecodedFrame(outFrame);
         return {};
+    }
+
+    [[nodiscard]] core::Status ensureSoftwareUploadRing(std::uint32_t width, std::uint32_t height,
+                                                        AVPixelFormat pixFmt) {
+        if (swRingWidth_ == width && swRingHeight_ == height && swRingAvFmt_ == pixFmt &&
+            swUploadRing_[0] != nullptr) {
+            return {};
+        }
+
+        releaseSoftwareUploadRing();
+
+        DXGI_FORMAT dxgiFmt = DXGI_FORMAT_UNKNOWN;
+        UINT arraySize = 1U;
+        core::PixelFormat rpFmt = core::PixelFormat::Unknown;
+
+        if (pixFmt == AV_PIX_FMT_YUV444P || pixFmt == AV_PIX_FMT_YUVJ444P) {
+            dxgiFmt = DXGI_FORMAT_R8_UNORM;
+            arraySize = 3U;
+            rpFmt = core::PixelFormat::Yuv444P8;
+        } else if (pixFmt == AV_PIX_FMT_YUV444P10LE || pixFmt == AV_PIX_FMT_YUV444P10MSBLE ||
+                   pixFmt == AV_PIX_FMT_YUV444P12LE || pixFmt == AV_PIX_FMT_YUV444P12MSBLE ||
+                   pixFmt == AV_PIX_FMT_YUV444P16LE) {
+            dxgiFmt = DXGI_FORMAT_R16_UNORM;
+            arraySize = 3U;
+            rpFmt = core::PixelFormat::Yuv444P10;
+        } else if (pixFmt == AV_PIX_FMT_NV12) {
+            dxgiFmt = DXGI_FORMAT_NV12;
+            arraySize = 1U;
+            rpFmt = core::PixelFormat::Nv12;
+        } else if (pixFmt == AV_PIX_FMT_P010LE || pixFmt == AV_PIX_FMT_P016LE) {
+            dxgiFmt = DXGI_FORMAT_P010;
+            arraySize = 1U;
+            rpFmt = core::PixelFormat::P010;
+        } else {
+            return core::makeError(core::ErrorCode::Unsupported,
+                                   "Unsupported SoftwareSimd decoded AVPixelFormat " +
+                                       std::to_string(static_cast<int>(pixFmt)));
+        }
+
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1U;
+        desc.ArraySize = arraySize;
+        desc.Format = dxgiFmt;
+        desc.SampleDesc.Count = 1U;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        desc.CPUAccessFlags = 0U;
+
+        for (auto& tex : swUploadRing_) {
+            if (FAILED(d3d11Device_->CreateTexture2D(&desc, nullptr, &tex))) {
+                releaseSoftwareUploadRing();
+                return core::makeError(core::ErrorCode::DecoderError,
+                                       "Failed to create D3D11 VRAM texture for SoftwareSimd");
+            }
+        }
+
+        swRingWidth_ = width;
+        swRingHeight_ = height;
+        swRingAvFmt_ = pixFmt;
+        swRingPixelFormat_ = rpFmt;
+        swRingWriteIdx_ = 0U;
+        return {};
+    }
+
+    [[nodiscard]] core::Status emitSoftwareUploadFrame(std::uint32_t width, std::uint32_t height,
+                                                       AVPixelFormat pixFmt,
+                                                       std::uint64_t frameIndex,
+                                                       std::int64_t captureTsUs,
+                                                       DecodedFrameCallback onDecodedFrame) {
+        if (auto ringStatus = ensureSoftwareUploadRing(width, height, pixFmt);
+            !ringStatus.has_value()) {
+            return ringStatus;
+        }
+
+        ID3D11Texture2D* dstTex = swUploadRing_[swRingWriteIdx_].Get();
+        swRingWriteIdx_ = (swRingWriteIdx_ + 1U) % kCudaInteropRingSize;
+
+        if (swRingPixelFormat_ == core::PixelFormat::Yuv444P8) {
+            for (UINT plane = 0; plane < 3U; ++plane) {
+                d3d11Context_->UpdateSubresource(dstTex, plane, nullptr, avFrame_->data[plane],
+                                                 static_cast<UINT>(avFrame_->linesize[plane]), 0U);
+            }
+        } else if (swRingPixelFormat_ == core::PixelFormat::Yuv444P10) {
+            const bool needLsbToMsbShift =
+                (pixFmt == AV_PIX_FMT_YUV444P10LE || pixFmt == AV_PIX_FMT_YUV444P12LE);
+            const unsigned int shiftBits = (pixFmt == AV_PIX_FMT_YUV444P12LE) ? 4U : 6U;
+            if (needLsbToMsbShift) {
+                const std::size_t planeBytes = static_cast<std::size_t>(width) * height * 2U;
+                swPlaneScratch_.resize(planeBytes);
+                auto* dst16 = reinterpret_cast<std::uint16_t*>(swPlaneScratch_.data());
+                for (UINT plane = 0; plane < 3U; ++plane) {
+                    const auto* srcBase = avFrame_->data[plane];
+                    const std::size_t srcPitch =
+                        static_cast<std::size_t>(avFrame_->linesize[plane]);
+                    for (std::uint32_t y = 0; y < height; ++y) {
+                        const auto* srcRow =
+                            reinterpret_cast<const std::uint16_t*>(srcBase + y * srcPitch);
+                        std::uint16_t* dstRow = dst16 + static_cast<std::size_t>(y) * width;
+                        for (std::uint32_t x = 0; x < width; ++x) {
+                            dstRow[x] = static_cast<std::uint16_t>(srcRow[x] << shiftBits);
+                        }
+                    }
+                    d3d11Context_->UpdateSubresource(dstTex, plane, nullptr, dst16, width * 2U, 0U);
+                }
+            } else {
+                for (UINT plane = 0; plane < 3U; ++plane) {
+                    d3d11Context_->UpdateSubresource(dstTex, plane, nullptr, avFrame_->data[plane],
+                                                     static_cast<UINT>(avFrame_->linesize[plane]),
+                                                     0U);
+                }
+            }
+        } else {
+            // Semi-planar NV12 / P010 packed upload
+            const std::size_t rowBytes =
+                (swRingPixelFormat_ == core::PixelFormat::P010) ? (width * 2U) : width;
+            const std::size_t yRows = height;
+            const std::size_t uvRows = height / 2U;
+            swPlaneScratch_.resize((yRows + uvRows) * rowBytes);
+            for (std::size_t y = 0; y < yRows; ++y) {
+                std::memcpy(swPlaneScratch_.data() + y * rowBytes,
+                            avFrame_->data[0] + y * static_cast<std::size_t>(avFrame_->linesize[0]),
+                            rowBytes);
+            }
+            for (std::size_t y = 0; y < uvRows; ++y) {
+                std::memcpy(swPlaneScratch_.data() + (yRows + y) * rowBytes,
+                            avFrame_->data[1] + y * static_cast<std::size_t>(avFrame_->linesize[1]),
+                            rowBytes);
+            }
+            d3d11Context_->UpdateSubresource(dstTex, 0U, nullptr, swPlaneScratch_.data(),
+                                             static_cast<UINT>(rowBytes), 0U);
+        }
+
+        core::GpuVideoFrame outFrame{};
+        outFrame.surface = {
+            .texture = dstTex,
+            .subresourceIndex = 0U,
+            .backend = core::GpuBackend::D3D11,
+            .pixelFormat = swRingPixelFormat_,
+            .width = width,
+            .height = height,
+        };
+        outFrame.colorSpace = extractColorSpace(avFrame_, latchedColorSpace_, swRingPixelFormat_);
+        outFrame.frameIndex = frameIndex;
+        outFrame.captureTimestampUs = captureTsUs;
+        onDecodedFrame(outFrame);
+        return {};
+    }
+
+    void releaseSoftwareUploadRing() noexcept {
+        for (auto& tex : swUploadRing_) {
+            tex.Reset();
+        }
+        swRingWidth_ = 0U;
+        swRingHeight_ = 0U;
+        swRingAvFmt_ = AV_PIX_FMT_NONE;
+        swRingPixelFormat_ = core::PixelFormat::Unknown;
+        swRingWriteIdx_ = 0U;
     }
 
     void releaseCudaInteropRingLocked() noexcept {
@@ -1199,7 +1481,7 @@ private:
         CUgraphicsResource cuResource{nullptr};
     };
 
-    DecoderBackend preferredBackend_{DecoderBackend::Auto};
+    DecoderOptions options_{};
     DecoderBackend activeBackend_{DecoderBackend::Auto};
     core::NativeGpuDeviceHandle gpuDevice_{};
     ComPtr<ID3D11Device> d3d11Device_{};
@@ -1208,6 +1490,7 @@ private:
 
     core::VideoCodec codec_{core::VideoCodec::Hevc};
     core::ColorSpaceInfo colorSpace_{};
+    core::ColorSpaceInfo latchedColorSpace_{};
     DecoderCapabilities capabilities_{};
 
     AVBufferRef* hwDeviceCtx_{nullptr};
@@ -1229,14 +1512,28 @@ private:
     std::uint32_t interopPlaneCount_{0};
     std::size_t interopRingWriteIdx_{0};
 
+    std::array<ComPtr<ID3D11Texture2D>, kCudaInteropRingSize> swUploadRing_{};
+    std::uint32_t swRingWidth_{0};
+    std::uint32_t swRingHeight_{0};
+    AVPixelFormat swRingAvFmt_{AV_PIX_FMT_NONE};
+    core::PixelFormat swRingPixelFormat_{core::PixelFormat::Unknown};
+    std::size_t swRingWriteIdx_{0};
+    std::vector<std::uint8_t> swPlaneScratch_{};
+
     std::vector<std::uint8_t> packetScratch_{};
     bool initialized_{false};
 };
 
 } // namespace
 
+std::unique_ptr<IVideoDecoder> createPlatformVideoDecoder(const DecoderOptions& options) {
+    return std::make_unique<FfmpegHardwareVideoDecoder>(options);
+}
+
 std::unique_ptr<IVideoDecoder> createPlatformVideoDecoder(DecoderBackend preferredBackend) {
-    return std::make_unique<FfmpegHardwareVideoDecoder>(preferredBackend);
+    DecoderOptions opts{};
+    opts.preferredBackend = preferredBackend;
+    return createPlatformVideoDecoder(opts);
 }
 
 core::Result<DecoderCapabilities> probeDecoderCapabilities(core::NativeGpuDeviceHandle gpuDevice) {

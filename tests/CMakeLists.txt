@@ -16,7 +16,15 @@ set(
 )
 
 if(WIN32)
-    list(APPEND RP_TEST_SOURCES dxgi_capture_test.cpp gpu_csc_test.cpp hw_decoder_test.cpp nvenc_encoder_test.cpp)
+    list(
+        APPEND
+        RP_TEST_SOURCES
+        dec002_color_hdr_test.cpp
+        dxgi_capture_test.cpp
+        gpu_csc_test.cpp
+        hw_decoder_test.cpp
+        nvenc_encoder_test.cpp
+    )
 endif()
 
 add_executable(rp_tests ${RP_TEST_SOURCES})

@@ -101,6 +101,7 @@ if(WIN32)
         platform/windows/D3D11GpuColorProcessor.cpp
         platform/windows/DxgiDesktopDuplication.cpp
         platform/windows/DxgiGpuContext.cpp
+        platform/windows/DxgiHdrSwapchainHelper.cpp
         platform/windows/FfmpegHardwareVideoDecoder.cpp
         platform/windows/NvencVideoEncoder.cpp
         platform/windows/WindowsEncoderProbe.cpp

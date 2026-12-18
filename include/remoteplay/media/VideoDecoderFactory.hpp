@@ -4,12 +4,27 @@
 #include "remoteplay/core/NativeHandles.hpp"
 #include "remoteplay/media/IVideoDecoder.hpp"
 
+#include <cstdint>
 #include <memory>
 
 namespace remoteplay::media {
 
-/// Creates the platform-native zero-copy hardware video decoder
-/// (D3D11VA / D3D12VA / CUDA-NVDEC on Windows).
+/// Construction options controlling hardware backend selection and explicit software fallback.
+struct DecoderOptions {
+    DecoderBackend preferredBackend{DecoderBackend::Auto};
+    /// When false (default), requesting a 4:4:4/lossless profile unsupported by GPU silicon fails
+    /// fast with ErrorCode::Unsupported (zero silent degradation). Set true only when the user
+    /// explicitly opts into multi-threaded SIMD software fallback.
+    bool allowSoftwareFallback{false};
+    /// Slice-thread count for opt-in SoftwareSimd fallback (0 = auto min(8, hardware_concurrency)).
+    std::uint32_t softwareThreadCount{0};
+};
+
+/// Creates the platform-native zero-copy hardware video decoder using explicit options.
+[[nodiscard]] std::unique_ptr<IVideoDecoder>
+createPlatformVideoDecoder(const DecoderOptions& options);
+
+/// Convenience overload creating a decoder with `allowSoftwareFallback = false`.
 [[nodiscard]] std::unique_ptr<IVideoDecoder>
 createPlatformVideoDecoder(DecoderBackend preferredBackend = DecoderBackend::Auto);
 

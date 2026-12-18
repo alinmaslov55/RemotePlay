@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -51,5 +52,28 @@ struct AnnexBNalSummary {
                                                         std::span<const std::byte> idrPacket,
                                                         std::span<const std::byte> seiNalUnits,
                                                         std::vector<std::byte>& outBuffer);
+
+/// Color, chroma, bit-depth, and HDR10 static metadata parsed directly from incoming Annex-B
+/// SPS/VUI and SEI (Payload Types 137 & 144) NAL units with zero heap allocations.
+struct ParsedBitstreamColorMetadata {
+    bool hasVuiColor{false};
+    bool hasFullRangeFlag{false};
+    bool hasMasteringDisplay{false};
+    bool hasContentLightLevel{false};
+    H273ColorInfo vui{};
+    std::optional<core::ChromaSubsampling> chroma{};
+    std::optional<std::uint8_t> bitDepth{};
+    core::HdrMetadata hdr{};
+};
+
+/// Parses SPS VUI color signaling and HDR10 SEI messages (Mastering Display 137 / MaxCLL 144)
+/// directly from an Annex-B H.264 or HEVC bitstream with zero heap allocations.
+[[nodiscard]] ParsedBitstreamColorMetadata
+parseBitstreamColorMetadata(core::VideoCodec codec, std::span<const std::byte> bitstream) noexcept;
+
+/// Merges parsed bitstream color/HDR10 metadata onto `base`, returning an updated ColorSpaceInfo.
+[[nodiscard]] core::ColorSpaceInfo
+applyParsedBitstreamColorMetadata(const ParsedBitstreamColorMetadata& parsed,
+                                  const core::ColorSpaceInfo& base) noexcept;
 
 } // namespace remoteplay::media
