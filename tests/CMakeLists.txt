@@ -5,6 +5,7 @@ set(
     concurrency_test.cpp
     config_test.cpp
     core_types_test.cpp
+    datachannel_mux_test.cpp
     encoder_capabilities_test.cpp
     fuzz_property_test.cpp
     interfaces_test.cpp

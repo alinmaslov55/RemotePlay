@@ -48,6 +48,8 @@ public:
     [[nodiscard]] std::size_t maxMessageSize() const noexcept;
     [[nodiscard]] std::string label() const;
     [[nodiscard]] std::optional<std::uint16_t> id() const noexcept;
+    [[nodiscard]] bool isOrdered() const noexcept;
+    [[nodiscard]] std::optional<std::uint32_t> maxRetransmits() const noexcept;
 
     void close() noexcept;
 

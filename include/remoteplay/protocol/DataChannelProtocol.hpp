@@ -1,0 +1,341 @@
+#pragma once
+
+#include "remoteplay/protocol/RtpMediaHeader.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string_view>
+
+namespace remoteplay::protocol {
+
+inline constexpr std::uint16_t kControlWireMagic = 0x5250U; // "RP"
+inline constexpr std::uint8_t kControlWireVersion = 1U;
+inline constexpr std::size_t kControlHeaderBytes = 8U;
+
+/// Four canonical SCTP DataChannels multiplexed over each RemotePlay PeerConnection.
+/// Enum values also define strict dispatch priority order (0 = highest priority).
+enum class DataChannelKind : std::uint8_t {
+    Control = 0,       ///< Ordered, Reliable — commands, negotiation, permissions, heartbeats
+    InputRealtime = 1, ///< Unordered, maxRetransmits=0 — relative mouse deltas, gamepad analog
+    InputReliable = 2, ///< Ordered, Reliable — discrete keys/buttons, periodic full state sync
+    Telemetry = 3,     ///< Unordered, maxRetransmits=0 — latency, FPS, bitrate, loss reports
+};
+
+inline constexpr std::size_t kDataChannelCount = 4U;
+
+inline constexpr std::string_view kLabelControl = "control";
+inline constexpr std::string_view kLabelInputRealtime = "input-realtime";
+inline constexpr std::string_view kLabelInputReliable = "input-reliable";
+inline constexpr std::string_view kLabelTelemetry = "telemetry";
+
+/// Per-channel reliability, priority, and DoS / bufferbloat bounds.
+struct DataChannelSpec {
+    DataChannelKind kind{DataChannelKind::Control};
+    std::string_view label{kLabelControl};
+    bool ordered{true};
+    std::optional<std::uint32_t> maxRetransmits{};
+    std::uint8_t priority{0U};           ///< 0 = Critical, 1 = Realtime, 2 = High, 3 = Low
+    std::size_t maxMessageBytes{16384U}; ///< Strict per-message DoS bound (TX & RX)
+    std::size_t maxBufferedBytes{65536U};
+};
+
+[[nodiscard]] constexpr DataChannelSpec defaultChannelSpec(DataChannelKind kind) noexcept {
+    switch (kind) {
+    case DataChannelKind::Control:
+        return DataChannelSpec{
+            .kind = DataChannelKind::Control,
+            .label = kLabelControl,
+            .ordered = true,
+            .maxRetransmits = std::nullopt,
+            .priority = 0U,
+            .maxMessageBytes = 16384U,
+            .maxBufferedBytes = 65536U,
+        };
+    case DataChannelKind::InputRealtime:
+        return DataChannelSpec{
+            .kind = DataChannelKind::InputRealtime,
+            .label = kLabelInputRealtime,
+            .ordered = false,
+            .maxRetransmits = 0U,
+            .priority = 1U,
+            .maxMessageBytes = 256U,
+            .maxBufferedBytes = 16384U,
+        };
+    case DataChannelKind::InputReliable:
+        return DataChannelSpec{
+            .kind = DataChannelKind::InputReliable,
+            .label = kLabelInputReliable,
+            .ordered = true,
+            .maxRetransmits = std::nullopt,
+            .priority = 2U,
+            .maxMessageBytes = 4096U,
+            .maxBufferedBytes = 32768U,
+        };
+    case DataChannelKind::Telemetry:
+        return DataChannelSpec{
+            .kind = DataChannelKind::Telemetry,
+            .label = kLabelTelemetry,
+            .ordered = false,
+            .maxRetransmits = 0U,
+            .priority = 3U,
+            .maxMessageBytes = 4096U,
+            .maxBufferedBytes = 16384U,
+        };
+    }
+    return DataChannelSpec{};
+}
+
+[[nodiscard]] constexpr std::optional<DataChannelKind>
+parseDataChannelLabel(std::string_view label) noexcept {
+    if (label == kLabelControl) {
+        return DataChannelKind::Control;
+    }
+    if (label == kLabelInputRealtime) {
+        return DataChannelKind::InputRealtime;
+    }
+    if (label == kLabelInputReliable) {
+        return DataChannelKind::InputReliable;
+    }
+    if (label == kLabelTelemetry) {
+        return DataChannelKind::Telemetry;
+    }
+    return std::nullopt;
+}
+
+/// Control channel binary message opcodes carried inside `control` (ordered, reliable).
+enum class ControlMessageType : std::uint8_t {
+    HeartbeatPing = 1,
+    HeartbeatPong = 2,
+    DisconnectImmediate = 3,
+    PermissionUpdate = 4,
+    SessionCommand = 5,
+    InputResetRequest = 6,
+};
+
+struct HeartbeatPingMessage {
+    std::uint32_t sequence{0};
+    std::int64_t senderTimestampUs{0};
+};
+
+struct HeartbeatPongMessage {
+    std::uint32_t sequence{0};
+    std::int64_t echoTimestampUs{0};
+    std::int64_t responderTimestampUs{0};
+};
+
+struct DisconnectMessage {
+    std::uint16_t reasonCode{0};
+    std::int64_t senderTimestampUs{0};
+};
+
+struct PermissionUpdateMessage {
+    std::uint32_t permissionMask{0};
+    std::uint32_t epoch{0};
+};
+
+/// Fixed 48-byte binary telemetry report carried over `telemetry` (unordered, unreliable).
+struct TelemetryReportMessage {
+    std::int64_t timestampUs{0};
+    std::uint32_t rttUs{0};
+    std::uint32_t glassToGlassUs{0};
+    std::uint32_t fpsX100{0};
+    std::uint32_t videoBitrateKbps{0};
+    std::uint16_t lossPermille{0};
+    std::uint16_t qualityTier{0};
+    std::uint32_t fecRecoveredFrames{0};
+    std::uint32_t droppedFrames{0};
+    std::uint32_t flags{0};
+    std::uint64_t reserved{0};
+};
+
+inline constexpr std::size_t kHeartbeatPingBytes = kControlHeaderBytes + 12U;
+inline constexpr std::size_t kHeartbeatPongBytes = kControlHeaderBytes + 20U;
+inline constexpr std::size_t kDisconnectMessageBytes = kControlHeaderBytes + 10U;
+inline constexpr std::size_t kPermissionUpdateBytes = kControlHeaderBytes + 8U;
+inline constexpr std::size_t kTelemetryReportBytes = 48U;
+
+[[nodiscard]] inline bool writeControlHeader(std::span<std::byte> out, ControlMessageType type,
+                                             std::uint8_t flags,
+                                             std::uint16_t payloadLen) noexcept {
+    if (out.size() < kControlHeaderBytes + payloadLen) {
+        return false;
+    }
+    writeLe16(out.data() + 0U, kControlWireMagic);
+    out[2] = static_cast<std::byte>(kControlWireVersion);
+    out[3] = static_cast<std::byte>(type);
+    out[4] = static_cast<std::byte>(flags);
+    out[5] = std::byte{0};
+    writeLe16(out.data() + 6U, payloadLen);
+    return true;
+}
+
+[[nodiscard]] inline bool peekControlMessageType(std::span<const std::byte> in,
+                                                 ControlMessageType& outType,
+                                                 std::uint16_t& outPayloadLen) noexcept {
+    if (in.size() < kControlHeaderBytes) {
+        return false;
+    }
+    if (readLe16(in.data()) != kControlWireMagic ||
+        static_cast<std::uint8_t>(in[2]) != kControlWireVersion) {
+        return false;
+    }
+    const auto rawType = static_cast<std::uint8_t>(in[3]);
+    if (rawType < static_cast<std::uint8_t>(ControlMessageType::HeartbeatPing) ||
+        rawType > static_cast<std::uint8_t>(ControlMessageType::InputResetRequest)) {
+        return false;
+    }
+    const std::uint16_t len = readLe16(in.data() + 6U);
+    if (in.size() < kControlHeaderBytes + len) {
+        return false;
+    }
+    outType = static_cast<ControlMessageType>(rawType);
+    outPayloadLen = len;
+    return true;
+}
+
+[[nodiscard]] inline bool serializeHeartbeatPing(std::span<std::byte> out,
+                                                 const HeartbeatPingMessage& msg) noexcept {
+    if (!writeControlHeader(out, ControlMessageType::HeartbeatPing, 0U, 12U)) {
+        return false;
+    }
+    std::byte* p = out.data() + kControlHeaderBytes;
+    writeLe32(p + 0U, msg.sequence);
+    writeLe64(p + 4U, static_cast<std::uint64_t>(msg.senderTimestampUs));
+    return true;
+}
+
+[[nodiscard]] inline bool parseHeartbeatPing(std::span<const std::byte> in,
+                                             HeartbeatPingMessage& out) noexcept {
+    ControlMessageType type{};
+    std::uint16_t len = 0U;
+    if (!peekControlMessageType(in, type, len) || type != ControlMessageType::HeartbeatPing ||
+        len < 12U) {
+        return false;
+    }
+    const std::byte* p = in.data() + kControlHeaderBytes;
+    out.sequence = readLe32(p + 0U);
+    out.senderTimestampUs = static_cast<std::int64_t>(readLe64(p + 4U));
+    return true;
+}
+
+[[nodiscard]] inline bool serializeHeartbeatPong(std::span<std::byte> out,
+                                                 const HeartbeatPongMessage& msg) noexcept {
+    if (!writeControlHeader(out, ControlMessageType::HeartbeatPong, 0U, 20U)) {
+        return false;
+    }
+    std::byte* p = out.data() + kControlHeaderBytes;
+    writeLe32(p + 0U, msg.sequence);
+    writeLe64(p + 4U, static_cast<std::uint64_t>(msg.echoTimestampUs));
+    writeLe64(p + 12U, static_cast<std::uint64_t>(msg.responderTimestampUs));
+    return true;
+}
+
+[[nodiscard]] inline bool parseHeartbeatPong(std::span<const std::byte> in,
+                                             HeartbeatPongMessage& out) noexcept {
+    ControlMessageType type{};
+    std::uint16_t len = 0U;
+    if (!peekControlMessageType(in, type, len) || type != ControlMessageType::HeartbeatPong ||
+        len < 20U) {
+        return false;
+    }
+    const std::byte* p = in.data() + kControlHeaderBytes;
+    out.sequence = readLe32(p + 0U);
+    out.echoTimestampUs = static_cast<std::int64_t>(readLe64(p + 4U));
+    out.responderTimestampUs = static_cast<std::int64_t>(readLe64(p + 12U));
+    return true;
+}
+
+[[nodiscard]] inline bool serializeDisconnect(std::span<std::byte> out,
+                                              const DisconnectMessage& msg) noexcept {
+    if (!writeControlHeader(out, ControlMessageType::DisconnectImmediate, 0U, 10U)) {
+        return false;
+    }
+    std::byte* p = out.data() + kControlHeaderBytes;
+    writeLe16(p + 0U, msg.reasonCode);
+    writeLe64(p + 2U, static_cast<std::uint64_t>(msg.senderTimestampUs));
+    return true;
+}
+
+[[nodiscard]] inline bool parseDisconnect(std::span<const std::byte> in,
+                                          DisconnectMessage& out) noexcept {
+    ControlMessageType type{};
+    std::uint16_t len = 0U;
+    if (!peekControlMessageType(in, type, len) || type != ControlMessageType::DisconnectImmediate ||
+        len < 10U) {
+        return false;
+    }
+    const std::byte* p = in.data() + kControlHeaderBytes;
+    out.reasonCode = readLe16(p + 0U);
+    out.senderTimestampUs = static_cast<std::int64_t>(readLe64(p + 2U));
+    return true;
+}
+
+[[nodiscard]] inline bool serializePermissionUpdate(std::span<std::byte> out,
+                                                    const PermissionUpdateMessage& msg) noexcept {
+    if (!writeControlHeader(out, ControlMessageType::PermissionUpdate, 0U, 8U)) {
+        return false;
+    }
+    std::byte* p = out.data() + kControlHeaderBytes;
+    writeLe32(p + 0U, msg.permissionMask);
+    writeLe32(p + 4U, msg.epoch);
+    return true;
+}
+
+[[nodiscard]] inline bool parsePermissionUpdate(std::span<const std::byte> in,
+                                                PermissionUpdateMessage& out) noexcept {
+    ControlMessageType type{};
+    std::uint16_t len = 0U;
+    if (!peekControlMessageType(in, type, len) || type != ControlMessageType::PermissionUpdate ||
+        len < 8U) {
+        return false;
+    }
+    const std::byte* p = in.data() + kControlHeaderBytes;
+    out.permissionMask = readLe32(p + 0U);
+    out.epoch = readLe32(p + 4U);
+    return true;
+}
+
+[[nodiscard]] inline bool serializeTelemetryReport(std::span<std::byte> out,
+                                                   const TelemetryReportMessage& msg) noexcept {
+    if (out.size() < kTelemetryReportBytes) {
+        return false;
+    }
+    std::byte* p = out.data();
+    writeLe64(p + 0U, static_cast<std::uint64_t>(msg.timestampUs));
+    writeLe32(p + 8U, msg.rttUs);
+    writeLe32(p + 12U, msg.glassToGlassUs);
+    writeLe32(p + 16U, msg.fpsX100);
+    writeLe32(p + 20U, msg.videoBitrateKbps);
+    writeLe16(p + 24U, msg.lossPermille);
+    writeLe16(p + 26U, msg.qualityTier);
+    writeLe32(p + 28U, msg.fecRecoveredFrames);
+    writeLe32(p + 32U, msg.droppedFrames);
+    writeLe32(p + 36U, msg.flags);
+    writeLe64(p + 40U, msg.reserved);
+    return true;
+}
+
+[[nodiscard]] inline bool parseTelemetryReport(std::span<const std::byte> in,
+                                               TelemetryReportMessage& out) noexcept {
+    if (in.size() < kTelemetryReportBytes) {
+        return false;
+    }
+    const std::byte* p = in.data();
+    out.timestampUs = static_cast<std::int64_t>(readLe64(p + 0U));
+    out.rttUs = readLe32(p + 8U);
+    out.glassToGlassUs = readLe32(p + 12U);
+    out.fpsX100 = readLe32(p + 16U);
+    out.videoBitrateKbps = readLe32(p + 20U);
+    out.lossPermille = readLe16(p + 24U);
+    out.qualityTier = readLe16(p + 26U);
+    out.fecRecoveredFrames = readLe32(p + 28U);
+    out.droppedFrames = readLe32(p + 32U);
+    out.flags = readLe32(p + 36U);
+    out.reserved = readLe64(p + 40U);
+    return true;
+}
+
+} // namespace remoteplay::protocol

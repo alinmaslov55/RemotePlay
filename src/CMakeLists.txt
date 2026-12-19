@@ -162,6 +162,7 @@ endif()
 add_library(
     rp_network
     STATIC
+        network/DataChannelMultiplexer.cpp
         network/DelayGradientBwe.cpp
         network/NetworkRuntime.cpp
         network/NetworkStub.cpp

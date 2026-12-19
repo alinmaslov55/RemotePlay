@@ -443,6 +443,21 @@ std::optional<std::uint16_t> DataChannel::id() const noexcept {
     return v.has_value() ? std::optional<std::uint16_t>(*v) : std::nullopt;
 }
 
+bool DataChannel::isOrdered() const noexcept {
+    if (!impl_ || !impl_->dc) {
+        return true;
+    }
+    return !impl_->dc->reliability().unordered;
+}
+
+std::optional<std::uint32_t> DataChannel::maxRetransmits() const noexcept {
+    if (!impl_ || !impl_->dc) {
+        return std::nullopt;
+    }
+    const auto r = impl_->dc->reliability().maxRetransmits;
+    return r.has_value() ? std::optional<std::uint32_t>(*r) : std::nullopt;
+}
+
 void DataChannel::close() noexcept {
     if (impl_ && impl_->dc) {
         try {
