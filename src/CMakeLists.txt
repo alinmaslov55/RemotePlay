@@ -33,6 +33,7 @@ endif()
 add_library(
     rp_protocol
     STATIC
+        protocol/LanDiscoveryProtocol.cpp
         protocol/ProtocolStub.cpp
         protocol/ReedSolomonFec.cpp
 )
@@ -164,6 +165,8 @@ add_library(
     STATIC
         network/DataChannelMultiplexer.cpp
         network/DelayGradientBwe.cpp
+        network/LanDirectSignaling.cpp
+        network/LanDiscovery.cpp
         network/NetworkRuntime.cpp
         network/NetworkStub.cpp
         network/PacketPacer.cpp
@@ -182,6 +185,9 @@ target_link_libraries(
         RemotePlay::Security
     PRIVATE
         LibDataChannel::LibDataChannel
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        nlohmann_json::nlohmann_json
 )
 if(WIN32)
     target_link_libraries(rp_network PRIVATE ws2_32)

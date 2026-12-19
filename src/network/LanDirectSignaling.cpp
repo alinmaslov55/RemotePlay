@@ -1,0 +1,847 @@
+#include "remoteplay/network/LanDirectSignaling.hpp"
+
+#include "remoteplay/core/Clock.hpp"
+#include "remoteplay/core/Logging.hpp"
+#include "remoteplay/network/SocketTuning.hpp"
+#include "remoteplay/protocol/RtpMediaHeader.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <mutex>
+#include <stop_token>
+#include <thread>
+
+#ifdef _MSC_VER
+#pragma warning(push, 0)
+#endif
+// clang-format off
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#include <nlohmann/json.hpp>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+// clang-format on
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+namespace remoteplay::network {
+
+namespace {
+
+constexpr std::uint32_t kMaxSignalingFrameBytes = 65536U;
+
+#ifdef _WIN32
+using NativeSocket = SOCKET;
+constexpr NativeSocket kInvalidSocket = INVALID_SOCKET;
+
+void closeTcpSocket(NativeSocket& s) noexcept {
+    if (s != INVALID_SOCKET) {
+        closesocket(s);
+        s = INVALID_SOCKET;
+    }
+}
+
+class ScopedWsa final {
+public:
+    ScopedWsa() noexcept {
+        WSADATA data{};
+        ok_ = (WSAStartup(MAKEWORD(2, 2), &data) == 0);
+    }
+    ~ScopedWsa() noexcept {
+        if (ok_) {
+            WSACleanup();
+        }
+    }
+    [[nodiscard]] bool ok() const noexcept {
+        return ok_;
+    }
+
+private:
+    bool ok_{false};
+};
+#else
+using NativeSocket = int;
+constexpr NativeSocket kInvalidSocket = -1;
+
+void closeTcpSocket(NativeSocket& s) noexcept {
+    if (s >= 0) {
+        close(s);
+        s = -1;
+    }
+}
+#endif
+
+void configureTcpSocketTimeouts(NativeSocket sock, std::uint32_t timeoutMs) noexcept {
+    const int noDelay = 1;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay),
+               sizeof(noDelay));
+#ifdef _WIN32
+    const DWORD tv = timeoutMs;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+    timeval tv{};
+    tv.tv_sec = static_cast<long>(timeoutMs / 1000U);
+    tv.tv_usec = static_cast<long>((timeoutMs % 1000U) * 1000U);
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+}
+
+[[nodiscard]] bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::string computeX509Sha256Fingerprint(const X509* cert) {
+    if (cert == nullptr) {
+        return {};
+    }
+    unsigned char digest[EVP_MAX_MD_SIZE]{};
+    unsigned int len = 0U;
+    if (X509_digest(cert, EVP_sha256(), digest, &len) != 1 || len == 0U) {
+        return {};
+    }
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(len * 3U);
+    for (unsigned int i = 0U; i < len; ++i) {
+        if (i > 0U) {
+            out.push_back(':');
+        }
+        out.push_back(kHex[(digest[i] >> 4U) & 0x0FU]);
+        out.push_back(kHex[digest[i] & 0x0FU]);
+    }
+    return out;
+}
+
+[[nodiscard]] bool generateEphemeralEcdsaCert(EVP_PKEY*& outKey, X509*& outCert) {
+    outKey = EVP_EC_gen("P-256");
+    if (outKey == nullptr) {
+        return false;
+    }
+
+    outCert = X509_new();
+    if (outCert == nullptr) {
+        EVP_PKEY_free(outKey);
+        outKey = nullptr;
+        return false;
+    }
+
+    X509_set_version(outCert, 2L); // X.509 v3
+    ASN1_INTEGER_set(X509_get_serialNumber(outCert), 1L);
+    X509_gmtime_adj(X509_getm_notBefore(outCert), -60L);
+    X509_gmtime_adj(X509_getm_notAfter(outCert), 60L * 60L * 24L * 365L);
+    X509_set_pubkey(outCert, outKey);
+
+    X509_NAME* name = X509_get_subject_name(outCert);
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                               reinterpret_cast<const unsigned char*>("RemotePlay-LAN"), -1, -1, 0);
+    X509_set_issuer_name(outCert, name);
+
+    if (X509_sign(outCert, outKey, EVP_sha256()) <= 0) {
+        X509_free(outCert);
+        EVP_PKEY_free(outKey);
+        outCert = nullptr;
+        outKey = nullptr;
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool sslWriteExact(SSL* ssl, const void* data, std::size_t len) noexcept {
+    const auto* ptr = static_cast<const std::uint8_t*>(data);
+    std::size_t written = 0U;
+    while (written < len) {
+        const int n = SSL_write(ssl, ptr + written, static_cast<int>(len - written));
+        if (n <= 0) {
+            return false;
+        }
+        written += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+[[nodiscard]] bool sslReadExact(SSL* ssl, void* data, std::size_t len) noexcept {
+    auto* ptr = static_cast<std::uint8_t*>(data);
+    std::size_t total = 0U;
+    while (total < len) {
+        const int n = SSL_read(ssl, ptr + total, static_cast<int>(len - total));
+        if (n <= 0) {
+            return false;
+        }
+        total += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+[[nodiscard]] bool writeFramedPayload(SSL* ssl, std::string_view payload) noexcept {
+    if (payload.empty() || payload.size() > kMaxSignalingFrameBytes) {
+        return false;
+    }
+    std::array<std::byte, 4> hdr{};
+    protocol::writeBe32(hdr.data(), static_cast<std::uint32_t>(payload.size()));
+    return sslWriteExact(ssl, hdr.data(), hdr.size()) &&
+           sslWriteExact(ssl, payload.data(), payload.size());
+}
+
+[[nodiscard]] bool readFramedPayload(SSL* ssl, std::string& out) {
+    std::array<std::byte, 4> hdr{};
+    if (!sslReadExact(ssl, hdr.data(), hdr.size())) {
+        return false;
+    }
+    const std::uint32_t len = protocol::readBe32(hdr.data());
+    if (len == 0U || len > kMaxSignalingFrameBytes) {
+        return false;
+    }
+    out.resize(len);
+    return sslReadExact(ssl, out.data(), len);
+}
+
+[[nodiscard]] nlohmann::json serializeCandidatesJson(const std::vector<IceCandidate>& cands) {
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& c : cands) {
+        arr.push_back({{"candidate", c.candidate}, {"mid", c.mid}});
+    }
+    return arr;
+}
+
+[[nodiscard]] std::vector<IceCandidate> parseCandidatesJson(const nlohmann::json& arr) {
+    std::vector<IceCandidate> out;
+    if (!arr.is_array()) {
+        return out;
+    }
+    for (const auto& item : arr) {
+        if (item.is_object() && item.contains("candidate") && item["candidate"].is_string()) {
+            const std::string candStr = item["candidate"].get<std::string>();
+            const std::string midStr = item.value("mid", std::string{});
+            out.push_back(classifyIceCandidate(candStr, midStr));
+        }
+    }
+    prioritizeLanHostCandidates(out);
+    return out;
+}
+
+[[nodiscard]] std::string serializeOfferJson(const LanSignalingOffer& offer) {
+    nlohmann::json j = {
+        {"version", 1},
+        {"guestDeviceId", offer.guestDeviceId.toHex()},
+        {"guestDeviceName", offer.guestDeviceName},
+        {"pairingToken", offer.pairingToken},
+        {"sdp", offer.offerSdp.sdp},
+        {"candidates", serializeCandidatesJson(offer.hostCandidates)},
+    };
+    if (offer.offerSdp.fingerprint.has_value()) {
+        j["dtlsFpAlg"] = offer.offerSdp.fingerprint->algorithm;
+        j["dtlsFpVal"] = offer.offerSdp.fingerprint->value;
+    }
+    return j.dump();
+}
+
+[[nodiscard]] bool parseOfferJson(std::string_view text, LanSignalingOffer& out) {
+    try {
+        const auto j = nlohmann::json::parse(text);
+        if (!j.is_object() || j.value("version", 0) != 1) {
+            return false;
+        }
+        auto idRes = core::DeviceId::fromHex(j.value("guestDeviceId", std::string{}));
+        if (!idRes.has_value()) {
+            return false;
+        }
+        out = {};
+        out.guestDeviceId = *idRes;
+        out.guestDeviceName = j.value("guestDeviceName", std::string{});
+        out.pairingToken = j.value("pairingToken", std::string{});
+        out.offerSdp.type = SdpType::Offer;
+        out.offerSdp.sdp = j.value("sdp", std::string{});
+        if (out.offerSdp.sdp.empty()) {
+            return false;
+        }
+        if (j.contains("dtlsFpVal") && j["dtlsFpVal"].is_string()) {
+            out.offerSdp.fingerprint = CertificateFingerprint{
+                .algorithm = j.value("dtlsFpAlg", std::string{"sha-256"}),
+                .value = j["dtlsFpVal"].get<std::string>(),
+            };
+        }
+        if (j.contains("candidates")) {
+            out.hostCandidates = parseCandidatesJson(j["candidates"]);
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+[[nodiscard]] std::string serializeAnswerJson(const LanSignalingAnswer& ans) {
+    nlohmann::json j = {
+        {"version", 1},
+        {"accepted", ans.accepted},
+        {"rejectReason", ans.rejectReason},
+        {"hostDeviceId", ans.hostDeviceId.toHex()},
+        {"hostDeviceName", ans.hostDeviceName},
+        {"sdp", ans.answerSdp.sdp},
+        {"candidates", serializeCandidatesJson(ans.hostCandidates)},
+    };
+    if (ans.answerSdp.fingerprint.has_value()) {
+        j["dtlsFpAlg"] = ans.answerSdp.fingerprint->algorithm;
+        j["dtlsFpVal"] = ans.answerSdp.fingerprint->value;
+    }
+    return j.dump();
+}
+
+[[nodiscard]] bool parseAnswerJson(std::string_view text, LanSignalingAnswer& out) {
+    try {
+        const auto j = nlohmann::json::parse(text);
+        if (!j.is_object() || j.value("version", 0) != 1) {
+            return false;
+        }
+        out = {};
+        out.accepted = j.value("accepted", false);
+        out.rejectReason = j.value("rejectReason", std::string{});
+        if (const auto idHex = j.value("hostDeviceId", std::string{}); !idHex.empty()) {
+            if (auto idRes = core::DeviceId::fromHex(idHex); idRes.has_value()) {
+                out.hostDeviceId = *idRes;
+            }
+        }
+        out.hostDeviceName = j.value("hostDeviceName", std::string{});
+        out.answerSdp.type = SdpType::Answer;
+        out.answerSdp.sdp = j.value("sdp", std::string{});
+        if (j.contains("dtlsFpVal") && j["dtlsFpVal"].is_string()) {
+            out.answerSdp.fingerprint = CertificateFingerprint{
+                .algorithm = j.value("dtlsFpAlg", std::string{"sha-256"}),
+                .value = j["dtlsFpVal"].get<std::string>(),
+            };
+        }
+        if (j.contains("candidates")) {
+            out.hostCandidates = parseCandidatesJson(j["candidates"]);
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// LanDirectSignalingServer
+// ---------------------------------------------------------------------------
+struct LanDirectSignalingServer::Impl {
+#ifdef _WIN32
+    ScopedWsa wsa{};
+#endif
+    LanSignalingServerConfig config{};
+    OfferHandler handler{};
+    SSL_CTX* sslCtx{nullptr};
+    NativeSocket listenSock{kInvalidSocket};
+    std::uint16_t boundPort{0U};
+    std::string tlsFingerprint{};
+    std::atomic<bool> running{false};
+    std::jthread acceptThread{};
+
+    void handleClient(NativeSocket clientSock) {
+        configureTcpSocketTimeouts(clientSock, config.handshakeTimeoutMs);
+
+        SSL* ssl = SSL_new(sslCtx);
+        if (ssl == nullptr) {
+            closeTcpSocket(clientSock);
+            return;
+        }
+        SSL_set_fd(ssl, static_cast<int>(clientSock));
+
+        if (SSL_accept(ssl) == 1) {
+            std::string reqPayload;
+            if (readFramedPayload(ssl, reqPayload)) {
+                LanSignalingOffer offer{};
+                LanSignalingAnswer ans{};
+                ans.hostDeviceId = config.hostDeviceId;
+                ans.hostDeviceName = config.hostDeviceName;
+
+                if (!parseOfferJson(reqPayload, offer)) {
+                    ans.accepted = false;
+                    ans.rejectReason = "Malformed LAN signaling offer";
+                } else if (!config.allowLoopback && !config.hostDeviceId.isZero() &&
+                           offer.guestDeviceId == config.hostDeviceId) {
+                    RP_LOG_WARN(core::LogCategory::Security,
+                                "Blocked self-loop LAN handshake from identical DeviceId");
+                    ans.accepted = false;
+                    ans.rejectReason = "SelfLoopBlocked: Guest DeviceId matches Host DeviceId";
+                } else if (handler) {
+                    ans = handler(offer);
+                    if (ans.hostDeviceId.isZero()) {
+                        ans.hostDeviceId = config.hostDeviceId;
+                    }
+                    if (ans.hostDeviceName.empty()) {
+                        ans.hostDeviceName = config.hostDeviceName;
+                    }
+                } else {
+                    ans.accepted = false;
+                    ans.rejectReason = "Host signaling handler not registered";
+                }
+
+                const std::string respPayload = serializeAnswerJson(ans);
+                (void)writeFramedPayload(ssl, respPayload);
+            }
+            SSL_shutdown(ssl);
+        }
+
+        SSL_free(ssl);
+        closeTcpSocket(clientSock);
+    }
+
+    void acceptLoop(std::stop_token st) {
+        while (!st.stop_requested()) {
+            fd_set readSet;
+            FD_ZERO(&readSet);
+            FD_SET(listenSock, &readSet);
+            timeval tv{};
+            tv.tv_sec = 0;
+            tv.tv_usec = 40'000; // 40 ms poll so stop() exits immediately
+
+#ifdef _WIN32
+            const int rc = select(0, &readSet, nullptr, nullptr, &tv);
+#else
+            const int rc = select(listenSock + 1, &readSet, nullptr, nullptr, &tv);
+#endif
+            if (rc <= 0 || !FD_ISSET(listenSock, &readSet)) {
+                continue;
+            }
+
+            sockaddr_in clientAddr{};
+            socklen_t addrLen = static_cast<socklen_t>(sizeof(clientAddr));
+            NativeSocket clientSock =
+                accept(listenSock, reinterpret_cast<sockaddr*>(&clientAddr), &addrLen);
+            if (clientSock == kInvalidSocket) {
+                continue;
+            }
+            handleClient(clientSock);
+        }
+    }
+
+    void cleanup() noexcept {
+        if (acceptThread.joinable()) {
+            acceptThread.request_stop();
+            acceptThread.join();
+        }
+        closeTcpSocket(listenSock);
+        if (sslCtx != nullptr) {
+            SSL_CTX_free(sslCtx);
+            sslCtx = nullptr;
+        }
+        boundPort = 0U;
+        tlsFingerprint.clear();
+        running.store(false, std::memory_order_release);
+    }
+};
+
+LanDirectSignalingServer::LanDirectSignalingServer() : impl_(std::make_unique<Impl>()) {}
+
+LanDirectSignalingServer::~LanDirectSignalingServer() {
+    stop();
+}
+
+core::Status LanDirectSignalingServer::start(const LanSignalingServerConfig& config,
+                                             OfferHandler handler) {
+    stop();
+
+#ifdef _WIN32
+    if (!impl_->wsa.ok()) {
+        return core::makeError(core::ErrorCode::NetworkError, "WSAStartup failed");
+    }
+#endif
+    if (!handler) {
+        return core::makeError(core::ErrorCode::InvalidArgument,
+                               "LanDirectSignalingServer requires a valid OfferHandler");
+    }
+
+    impl_->config = config;
+    impl_->handler = std::move(handler);
+
+    impl_->sslCtx = SSL_CTX_new(TLS_server_method());
+    if (impl_->sslCtx == nullptr) {
+        return core::makeError(core::ErrorCode::NetworkError,
+                               "SSL_CTX_new(TLS_server_method) failed");
+    }
+    SSL_CTX_set_min_proto_version(impl_->sslCtx, TLS1_3_VERSION);
+
+    if (config.certificatePemFile.has_value() && config.keyPemFile.has_value()) {
+        if (SSL_CTX_use_certificate_file(impl_->sslCtx, config.certificatePemFile->c_str(),
+                                         SSL_FILETYPE_PEM) != 1 ||
+            SSL_CTX_use_PrivateKey_file(impl_->sslCtx, config.keyPemFile->c_str(),
+                                        SSL_FILETYPE_PEM) != 1) {
+            impl_->cleanup();
+            return core::makeError(core::ErrorCode::AuthFailed,
+                                   "Failed to load Host TLS certificate/key PEM files");
+        }
+        const X509* loadedCert = SSL_CTX_get0_certificate(impl_->sslCtx);
+        impl_->tlsFingerprint = computeX509Sha256Fingerprint(loadedCert);
+    } else {
+        EVP_PKEY* pkey = nullptr;
+        X509* cert = nullptr;
+        if (!generateEphemeralEcdsaCert(pkey, cert)) {
+            impl_->cleanup();
+            return core::makeError(core::ErrorCode::InternalError,
+                                   "Failed to generate ephemeral ECDSA P-256 TLS certificate");
+        }
+        impl_->tlsFingerprint = computeX509Sha256Fingerprint(cert);
+        const bool okCert = (SSL_CTX_use_certificate(impl_->sslCtx, cert) == 1);
+        const bool okKey = (SSL_CTX_use_PrivateKey(impl_->sslCtx, pkey) == 1);
+        X509_free(cert);
+        EVP_PKEY_free(pkey);
+        if (!okCert || !okKey) {
+            impl_->cleanup();
+            return core::makeError(core::ErrorCode::InternalError,
+                                   "Failed to attach ephemeral ECDSA cert/key to SSL_CTX");
+        }
+    }
+
+    impl_->listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (impl_->listenSock == kInvalidSocket) {
+        impl_->cleanup();
+        return core::makeError(core::ErrorCode::NetworkError,
+                               "Failed to create LAN signaling TCP listen socket");
+    }
+
+    const int reuse = 1;
+    setsockopt(impl_->listenSock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse),
+               sizeof(reuse));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(config.listenPort);
+    if (config.bindAddress.empty() || config.bindAddress == "0.0.0.0") {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (inet_pton(AF_INET, config.bindAddress.c_str(), &addr.sin_addr) != 1) {
+        impl_->cleanup();
+        return core::makeError(core::ErrorCode::InvalidArgument,
+                               "Invalid LanSignalingServerConfig bindAddress");
+    }
+
+    if (bind(impl_->listenSock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        listen(impl_->listenSock, 8) != 0) {
+        impl_->cleanup();
+        return core::makeError(core::ErrorCode::NetworkError,
+                               "Failed to bind/listen on LAN signaling port");
+    }
+
+    sockaddr_in bound{};
+    socklen_t boundLen = static_cast<socklen_t>(sizeof(bound));
+    if (getsockname(impl_->listenSock, reinterpret_cast<sockaddr*>(&bound), &boundLen) == 0) {
+        impl_->boundPort = ntohs(bound.sin_port);
+    }
+
+    impl_->running.store(true, std::memory_order_release);
+    impl_->acceptThread =
+        std::jthread([this](std::stop_token st) { impl_->acceptLoop(std::move(st)); });
+
+    RP_LOG_INFO(core::LogCategory::Network,
+                "LanDirectSignalingServer listening on {}:{} (TLS 1.3, fp={})", config.bindAddress,
+                impl_->boundPort, impl_->tlsFingerprint);
+    return {};
+}
+
+void LanDirectSignalingServer::stop() noexcept {
+    if (impl_) {
+        impl_->cleanup();
+    }
+}
+
+bool LanDirectSignalingServer::isRunning() const noexcept {
+    return impl_ && impl_->running.load(std::memory_order_acquire);
+}
+
+std::uint16_t LanDirectSignalingServer::listeningPort() const noexcept {
+    return impl_ ? impl_->boundPort : 0U;
+}
+
+std::string LanDirectSignalingServer::tlsFingerprintSha256() const {
+    return impl_ ? impl_->tlsFingerprint : std::string{};
+}
+
+// ---------------------------------------------------------------------------
+// LanDirectSignalingClient
+// ---------------------------------------------------------------------------
+core::Result<LanSignalingAnswer>
+LanDirectSignalingClient::exchangeOffer(const LanSignalingClientConfig& config,
+                                        const LanSignalingOffer& offer) {
+#ifdef _WIN32
+    ScopedWsa wsa;
+    if (!wsa.ok()) {
+        return core::makeError(core::ErrorCode::NetworkError, "WSAStartup failed");
+    }
+#endif
+
+    if (config.hostAddress.empty() || config.hostPort == 0U) {
+        return core::makeError(core::ErrorCode::InvalidArgument,
+                               "LanSignalingClientConfig requires hostAddress and hostPort");
+    }
+
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(config.hostPort);
+    if (inet_pton(AF_INET, config.hostAddress.c_str(), &dst.sin_addr) != 1) {
+        return core::makeError(core::ErrorCode::InvalidArgument,
+                               "Invalid IPv4 hostAddress for LAN signaling");
+    }
+
+    NativeSocket sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == kInvalidSocket) {
+        return core::makeError(core::ErrorCode::NetworkError,
+                               "Failed to create LAN signaling TCP client socket");
+    }
+    configureTcpSocketTimeouts(sock, config.ioTimeoutMs);
+
+    if (connect(sock, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) != 0) {
+        closeTcpSocket(sock);
+        return core::makeError(core::ErrorCode::ConnectionRefused,
+                               "Failed to connect to LAN Host signaling port");
+    }
+
+    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+    if (ctx == nullptr) {
+        closeTcpSocket(sock);
+        return core::makeError(core::ErrorCode::NetworkError,
+                               "SSL_CTX_new(TLS_client_method) failed");
+    }
+    SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
+
+    SSL* ssl = SSL_new(ctx);
+    if (ssl == nullptr) {
+        SSL_CTX_free(ctx);
+        closeTcpSocket(sock);
+        return core::makeError(core::ErrorCode::NetworkError, "SSL_new failed");
+    }
+    SSL_set_fd(ssl, static_cast<int>(sock));
+
+    auto cleanup = [&]() noexcept {
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        closeTcpSocket(sock);
+    };
+
+    if (SSL_connect(ssl) != 1) {
+        cleanup();
+        return core::makeError(core::ErrorCode::AuthFailed,
+                               "TLS 1.3 handshake with LAN Host failed");
+    }
+
+    // Verify Host X.509 certificate SHA-256 fingerprint before sending any Offer/SDP!
+    X509* peerCert = SSL_get1_peer_certificate(ssl);
+    const std::string peerFp = computeX509Sha256Fingerprint(peerCert);
+    if (peerCert != nullptr) {
+        X509_free(peerCert);
+    }
+    if (peerFp.empty()) {
+        cleanup();
+        return core::makeError(core::ErrorCode::AuthFailed,
+                               "LAN Host did not present a valid TLS X.509 certificate");
+    }
+    if (config.expectedHostTlsFingerprintSha256.has_value() &&
+        !config.expectedHostTlsFingerprintSha256->empty() &&
+        !equalsIgnoreCaseAscii(*config.expectedHostTlsFingerprintSha256, peerFp)) {
+        RP_LOG_ERROR(core::LogCategory::Security,
+                     "LAN Host TLS certificate fingerprint mismatch — aborting handshake!");
+        cleanup();
+        return core::makeError(core::ErrorCode::AuthFailed,
+                               "LAN Host TLS SHA-256 fingerprint does not match discovered/pinned "
+                               "Host");
+    }
+
+    const std::string offerJson = serializeOfferJson(offer);
+    if (!writeFramedPayload(ssl, offerJson)) {
+        cleanup();
+        return core::makeError(core::ErrorCode::NetworkError,
+                               "Failed to write LAN signaling offer over TLS 1.3");
+    }
+
+    std::string answerJson;
+    if (!readFramedPayload(ssl, answerJson)) {
+        cleanup();
+        return core::makeError(core::ErrorCode::NetworkError,
+                               "Failed to read LAN signaling answer over TLS 1.3");
+    }
+
+    cleanup();
+
+    LanSignalingAnswer answer{};
+    if (!parseAnswerJson(answerJson, answer)) {
+        return core::makeError(core::ErrorCode::NetworkError,
+                               "Malformed LAN signaling answer JSON from Host");
+    }
+    if (!answer.accepted && answer.rejectReason.find("SelfLoopBlocked") != std::string::npos) {
+        return core::makeError(core::ErrorCode::SelfLoopBlocked, answer.rejectReason);
+    }
+    return answer;
+}
+
+// ---------------------------------------------------------------------------
+// ConnectionPolicy::LanDirectOnly Fast-Path Helpers
+// ---------------------------------------------------------------------------
+namespace {
+
+struct LanGatherState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::optional<SessionDescription> localDesc;
+    std::vector<IceCandidate> candidates;
+    bool gatheringComplete{false};
+};
+
+struct ScopedClearGatherCallbacks {
+    PeerConnection& pc;
+    ~ScopedClearGatherCallbacks() noexcept {
+        pc.onLocalDescription(nullptr);
+        pc.onLocalCandidate(nullptr);
+        pc.onGatheringStateChange(nullptr);
+    }
+};
+
+} // namespace
+
+core::Result<GatheredLanDescription> gatherLanDirectOffer(PeerConnection& guestPc,
+                                                          std::uint32_t maxGatherMs) {
+    auto state = std::make_shared<LanGatherState>();
+    ScopedClearGatherCallbacks clearGuard{guestPc};
+
+    guestPc.onLocalDescription([state](const SessionDescription& d) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->localDesc = d;
+        state->cv.notify_all();
+    });
+    guestPc.onLocalCandidate([state](const IceCandidate& c) {
+        if (c.type != IceCandidateType::Host) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->candidates.push_back(c);
+        state->cv.notify_all();
+    });
+    guestPc.onGatheringStateChange([state](IceGatheringState s) {
+        if (s == IceGatheringState::Complete) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->gatheringComplete = true;
+            state->cv.notify_all();
+        }
+    });
+
+    if (auto st = guestPc.startLocalOffer(); !st.has_value()) {
+        return std::unexpected(std::move(st.error()));
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxGatherMs);
+    {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        state->cv.wait_until(lock, deadline, [&]() {
+            return state->localDesc.has_value() &&
+                   (state->gatheringComplete || !state->candidates.empty());
+        });
+        // Give a tiny 15 ms grace window after first host candidate for dual-stack / other NICs
+        if (state->localDesc.has_value() && !state->gatheringComplete) {
+            state->cv.wait_for(lock, std::chrono::milliseconds(15),
+                               [&]() { return state->gatheringComplete; });
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (!state->localDesc.has_value()) {
+        return core::makeError(core::ErrorCode::Timeout,
+                               "Timed out waiting for LanDirectOnly local SDP Offer");
+    }
+
+    auto candidates = state->candidates;
+    prioritizeLanHostCandidates(candidates);
+    return GatheredLanDescription{
+        .description = *state->localDesc,
+        .hostCandidates = std::move(candidates),
+    };
+}
+
+core::Result<GatheredLanDescription> createLanDirectAnswer(PeerConnection& hostPc,
+                                                           const LanSignalingOffer& offer,
+                                                           std::uint32_t maxGatherMs) {
+    auto state = std::make_shared<LanGatherState>();
+    ScopedClearGatherCallbacks clearGuard{hostPc};
+
+    hostPc.onLocalDescription([state](const SessionDescription& d) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->localDesc = d;
+        state->cv.notify_all();
+    });
+    hostPc.onLocalCandidate([state](const IceCandidate& c) {
+        if (c.type != IceCandidateType::Host) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->candidates.push_back(c);
+        state->cv.notify_all();
+    });
+    hostPc.onGatheringStateChange([state](IceGatheringState s) {
+        if (s == IceGatheringState::Complete) {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->gatheringComplete = true;
+            state->cv.notify_all();
+        }
+    });
+
+    if (auto st = hostPc.setRemoteDescription(offer.offerSdp); !st.has_value()) {
+        return std::unexpected(std::move(st.error()));
+    }
+
+    for (const auto& remoteCand : offer.hostCandidates) {
+        (void)hostPc.addRemoteCandidate(remoteCand);
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxGatherMs);
+    {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        state->cv.wait_until(lock, deadline, [&]() {
+            return state->localDesc.has_value() &&
+                   (state->gatheringComplete || !state->candidates.empty());
+        });
+        if (state->localDesc.has_value() && !state->gatheringComplete) {
+            state->cv.wait_for(lock, std::chrono::milliseconds(15),
+                               [&]() { return state->gatheringComplete; });
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (!state->localDesc.has_value()) {
+        return core::makeError(core::ErrorCode::Timeout,
+                               "Timed out waiting for LanDirectOnly local SDP Answer");
+    }
+
+    auto candidates = state->candidates;
+    prioritizeLanHostCandidates(candidates);
+    return GatheredLanDescription{
+        .description = *state->localDesc,
+        .hostCandidates = std::move(candidates),
+    };
+}
+
+} // namespace remoteplay::network

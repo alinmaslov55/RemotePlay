@@ -9,6 +9,7 @@ set(
     encoder_capabilities_test.cpp
     fuzz_property_test.cpp
     interfaces_test.cpp
+    lan_direct_test.cpp
     logging_test.cpp
     mock_pipeline_test.cpp
     peer_connection_test.cpp
