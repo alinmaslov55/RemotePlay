@@ -497,21 +497,34 @@ struct UnifiedAppShell::Impl {
 
         ImGui::Spacing();
 
-        // Direct Connect / Pairing Code Card
-        ImGui::BeginChild("##GuestConnectCard", ImVec2(0.0F, 130.0F), true);
-        ImGui::TextColored(toImVec4(pal.accent), "Direct LAN Connect & Pairing");
+        // Direct Connect / Pairing Code & Viewport Mode Card
+        ImGui::BeginChild("##GuestConnectCard", ImVec2(0.0F, 152.0F), true);
+        ImGui::TextColored(toImVec4(pal.accent),
+                           "Direct LAN Connect, Pairing Code & Stream Viewport");
         ImGui::Separator();
 
-        ImGui::SetNextItemWidth(190.0F);
+        ImGui::SetNextItemWidth(175.0F);
         ImGui::InputText("Host IP", hostAddrInput.data(), hostAddrInput.size());
-        ImGui::SameLine(0.0F, 12.0F);
-        ImGui::SetNextItemWidth(80.0F);
+        ImGui::SameLine(0.0F, 10.0F);
+        ImGui::SetNextItemWidth(74.0F);
         ImGui::InputText("Port", hostPortInput.data(), hostPortInput.size());
-        ImGui::SameLine(0.0F, 12.0F);
-        ImGui::SetNextItemWidth(140.0F);
+        ImGui::SameLine(0.0F, 10.0F);
+        ImGui::SetNextItemWidth(130.0F);
         ImGui::InputText("Pairing Code", pairingCodeInput.data(), pairingCodeInput.size());
 
+        int vpMode = static_cast<int>(snapshot.preferredViewportMode);
+        const char* vpModes[] = {"Windowed", "Borderless Fullscreen (0-Copy)",
+                                 "Exclusive Fullscreen"};
+        ImGui::SetNextItemWidth(250.0F);
+        if (ImGui::Combo("Viewport Mode", &vpMode, vpModes, 3)) {
+            UiCommand cmd{};
+            cmd.kind = UiCommandKind::SetViewportDisplayMode;
+            cmd.viewportMode = static_cast<ViewportDisplayMode>(vpMode);
+            pushCommand(std::move(cmd));
+        }
+
         const auto parsedPort = static_cast<std::uint16_t>(std::atoi(hostPortInput.data()));
+        ImGui::SameLine(0.0F, 12.0F);
         ImGui::PushStyleColor(ImGuiCol_Button, toImVec4(pal.accent));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, toImVec4(pal.accentHover));
         ImGui::PushStyleColor(ImGuiCol_Text, toImVec4(pal.badgeText));
@@ -532,6 +545,64 @@ struct UnifiedAppShell::Impl {
             cmd.hostPort = parsedPort;
             cmd.pairingCode = pairingCodeInput.data();
             pushCommand(std::move(cmd));
+        }
+        ImGui::TextDisabled("Hotkeys — Release Mouse: %s  |  HUD: %s  |  Fullscreen: %s  |  "
+                            "Disconnect: %s",
+                            snapshot.viewportHotkeys.releaseMouseChord.c_str(),
+                            snapshot.viewportHotkeys.toggleHudChord.c_str(),
+                            snapshot.viewportHotkeys.cycleFullscreenChord.c_str(),
+                            snapshot.viewportHotkeys.disconnectChord.c_str());
+        ImGui::EndChild();
+
+        ImGui::Spacing();
+
+        // Saved Trusted Hosts (One-Click Reconnect)
+        ImGui::BeginChild("##GuestSavedHostsCard", ImVec2(0.0F, 145.0F), true);
+        ImGui::TextColored(toImVec4(pal.accent), "Saved Trusted Hosts (%zu)",
+                           snapshot.savedHosts.size());
+        ImGui::Separator();
+        if (snapshot.savedHosts.empty()) {
+            ImGui::TextDisabled(
+                "No saved Hosts yet. Pair once with a 5-minute code for one-click reconnect.");
+        } else if (ImGui::BeginTable("##SavedHostsTable", 4,
+                                     ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
+                                         ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("Host Name");
+            ImGui::TableSetupColumn("Last Address");
+            ImGui::TableSetupColumn("Visual Fingerprint");
+            ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 150.0F);
+            ImGui::TableHeadersRow();
+
+            for (std::size_t i = 0U; i < snapshot.savedHosts.size(); ++i) {
+                const auto& sh = snapshot.savedHosts[i];
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(sh.deviceName.c_str());
+                ImGui::TableNextColumn();
+                ImGui::Text("%s:%u", sh.lastAddress.c_str(), sh.lastPort);
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(sh.visualFingerprint.c_str());
+                ImGui::TableNextColumn();
+                ImGui::PushID(static_cast<int>(1000U + i));
+                if (ImGui::SmallButton("Connect")) {
+                    UiCommand cmd{};
+                    cmd.kind = UiCommandKind::ConnectToHost;
+                    cmd.targetDeviceId = sh.deviceId;
+                    cmd.hostAddress = sh.lastAddress;
+                    cmd.hostPort = sh.lastPort;
+                    cmd.expectedTlsFingerprint = sh.tlsFingerprintSha256;
+                    pushCommand(std::move(cmd));
+                }
+                ImGui::SameLine(0.0F, 6.0F);
+                if (ImGui::SmallButton("Forget")) {
+                    UiCommand cmd{};
+                    cmd.kind = UiCommandKind::ForgetSavedHost;
+                    cmd.targetDeviceId = sh.deviceId;
+                    pushCommand(std::move(cmd));
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
         }
         ImGui::EndChild();
 

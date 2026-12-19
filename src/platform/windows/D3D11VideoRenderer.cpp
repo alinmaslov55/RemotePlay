@@ -328,7 +328,9 @@ public:
             overlayCallback_(target);
         }
 
-        const bool useTearingFlip = (tearingActive_ && hints.allowTearing);
+        // DXGI forbids DXGI_PRESENT_ALLOW_TEARING during Exclusive Fullscreen (SetFullscreenState).
+        const bool useTearingFlip =
+            (tearingActive_ && !exclusiveFullscreenActive_ && hints.allowTearing);
         const UINT syncInterval = useTearingFlip ? 0U : 1U;
         const UINT presentFlags = useTearingFlip ? DXGI_PRESENT_ALLOW_TEARING : 0U;
 
@@ -345,7 +347,81 @@ public:
         }
 
         ++stats_.presentedFrames;
+        stats_.blanked = false;
         stats_.lastPresentSubmitMs = static_cast<double>(tEndUs - tStartUs) / 1000.0;
+        return {};
+    }
+
+    core::Status presentBlank(const PresentHints& hints) override {
+        if (!initialized_ || !swapChain_ || !backbufferRtv_) {
+            return core::makeError(core::ErrorCode::NotInitialized,
+                                   "D3D11VideoRenderer is not initialized");
+        }
+
+        if (frameLatencyWaitable_ != nullptr) {
+            (void)::WaitForSingleObjectEx(frameLatencyWaitable_, 50U, FALSE);
+        }
+
+        ID3D11RenderTargetView* rtv = backbufferRtv_.Get();
+        constexpr float kBlack[4] = {0.0F, 0.0F, 0.0F, 1.0F};
+        context_->OMSetRenderTargets(1U, &rtv, nullptr);
+        context_->ClearRenderTargetView(rtv, kBlack);
+
+        if (hints.renderOverlayHud && overlayCallback_) {
+            D3D11_VIEWPORT fullVp{};
+            fullVp.Width = static_cast<float>(config_.viewportWidth);
+            fullVp.Height = static_cast<float>(config_.viewportHeight);
+            fullVp.MaxDepth = 1.0F;
+            context_->RSSetViewports(1U, &fullVp);
+            context_->OMSetRenderTargets(1U, &rtv, nullptr);
+
+            const OverlayRenderTarget target{
+                .nativeDevice = device_.Get(),
+                .nativeContext = context_.Get(),
+                .renderTargetView = rtv,
+                .backBufferTexture = backbufferTex_.Get(),
+                .width = config_.viewportWidth,
+                .height = config_.viewportHeight,
+                .hdr10Active = stats_.hdr10Active,
+            };
+            overlayCallback_(target);
+        }
+
+        const bool useTearingFlip =
+            (tearingActive_ && !exclusiveFullscreenActive_ && hints.allowTearing);
+        const UINT syncInterval = useTearingFlip ? 0U : 1U;
+        const UINT presentFlags = useTearingFlip ? DXGI_PRESENT_ALLOW_TEARING : 0U;
+
+        const HRESULT hrPresent = swapChain_->Present(syncInterval, presentFlags);
+        if (FAILED(hrPresent)) {
+            if (hrPresent == DXGI_ERROR_DEVICE_REMOVED || hrPresent == DXGI_ERROR_DEVICE_RESET) {
+                return core::makeError(core::ErrorCode::GpuDeviceLost,
+                                       "DXGI PresentBlank failed: GPU device removed or reset");
+            }
+            return core::makeError(core::ErrorCode::RendererError,
+                                   "IDXGISwapChain::Present (blank) failed");
+        }
+
+        stats_.blanked = true;
+        return {};
+    }
+
+    core::Status setExclusiveFullscreen(bool enabled) override {
+        if (!initialized_ || !swapChain_) {
+            return core::makeError(core::ErrorCode::NotInitialized,
+                                   "D3D11VideoRenderer is not initialized");
+        }
+        if (enabled == exclusiveFullscreenActive_) {
+            return {};
+        }
+
+        const HRESULT hr = swapChain_->SetFullscreenState(enabled ? TRUE : FALSE, nullptr);
+        if (FAILED(hr)) {
+            return core::makeError(core::ErrorCode::RendererError,
+                                   "IDXGISwapChain::SetFullscreenState failed");
+        }
+        exclusiveFullscreenActive_ = enabled;
+        stats_.exclusiveFullscreenActive = enabled;
         return {};
     }
 
@@ -371,6 +447,11 @@ public:
         if (context_) {
             context_->ClearState();
             context_->Flush();
+        }
+
+        if (swapChain_ && exclusiveFullscreenActive_) {
+            (void)swapChain_->SetFullscreenState(FALSE, nullptr);
+            exclusiveFullscreenActive_ = false;
         }
 
         backbufferRtv_.Reset();
@@ -400,6 +481,7 @@ public:
         swapChainFlags_ = 0U;
         activeColorMode_ = SwapchainColorMode::SdrBt709Full;
         tearingActive_ = false;
+        exclusiveFullscreenActive_ = false;
         colorSpaceApplied_ = false;
         srvUseCounter_ = 0U;
         tsWriteIdx_ = 0U;
@@ -520,6 +602,7 @@ private:
         config_.viewportHeight = height;
         backbufferFormat_ = format;
         colorSpaceApplied_ = false;
+        ++stats_.resizeCount;
         return createBackbufferRtv();
     }
 
@@ -783,6 +866,7 @@ private:
     core::ColorSpaceInfo lastColorSpace_{};
     core::CursorMetadata latestCursor_{};
     bool tearingActive_{false};
+    bool exclusiveFullscreenActive_{false};
     bool colorSpaceApplied_{false};
 
     std::array<CachedSrvEntry, kSrvCacheCapacity> srvCache_{};

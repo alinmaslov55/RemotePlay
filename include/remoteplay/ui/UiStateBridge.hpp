@@ -6,6 +6,7 @@
 #include "remoteplay/core/TripleBufferMailbox.hpp"
 #include "remoteplay/protocol/SessionControlProtocol.hpp"
 #include "remoteplay/session/SessionStub.hpp"
+#include "remoteplay/ui/GuestStreamViewport.hpp"
 
 #include <cstdint>
 #include <string>
@@ -33,6 +34,16 @@ struct UiDiscoveredHostEntry {
     bool viaMdns{false};
 };
 
+/// Immutable UI projection of a saved/trusted remote Host shown in Guest Mode.
+struct UiSavedHostEntry {
+    core::DeviceId deviceId{};
+    std::string deviceName{};
+    std::string lastAddress{};
+    std::uint16_t lastPort{0U};
+    std::string visualFingerprint{};
+    std::string tlsFingerprintSha256{};
+};
+
 /// Plain-data snapshot published wait-free from session/controller threads into the UI thread.
 /// UI rendering reads strictly from this snapshot and never blocks capture/encode/input threads.
 struct UiStateSnapshot {
@@ -57,7 +68,10 @@ struct UiStateSnapshot {
 
     // Guest Mode fields
     std::vector<UiDiscoveredHostEntry> discoveredHosts{};
+    std::vector<UiSavedHostEntry> savedHosts{};
     std::string connectedHostName{};
+    ViewportDisplayMode preferredViewportMode{ViewportDisplayMode::BorderlessFullscreen};
+    ViewportHotkeyConfig viewportHotkeys{};
 
     // Negotiated fidelity & live telemetry summary
     std::string activeCodecSummary{};
@@ -85,6 +99,8 @@ enum class UiCommandKind : std::uint8_t {
     InvalidatePairingCode,
     RevokeTrustedDevice,
     RefreshLanHosts,
+    ForgetSavedHost,
+    SetViewportDisplayMode,
     ConnectToHost,
     PairWithHost,
     DisconnectSession,
@@ -105,6 +121,7 @@ struct UiCommand {
     std::string pairingCode{};
     std::string expectedTlsFingerprint{};
     core::AppConfig updatedConfig{};
+    ViewportDisplayMode viewportMode{ViewportDisplayMode::Windowed};
     bool minimizeToTrayOnClose{true};
 };
 

@@ -274,6 +274,7 @@ target_link_libraries(
 # 10. rp_ui (depends on: rp_core, rp_session)
 set(
     RP_UI_SOURCES
+    ui/GuestStreamViewport.cpp
     ui/UiStateBridge.cpp
     ui/UiStub.cpp
     ui/UiTheme.cpp

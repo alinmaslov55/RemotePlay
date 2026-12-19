@@ -43,8 +43,11 @@ struct RendererStats {
     double lastPresentSubmitMs{0.0};
     double lastGpuShaderMs{0.0};
     std::uint64_t presentedFrames{0};
+    std::uint64_t resizeCount{0};
     bool tearingActive{false};
     bool hdr10Active{false};
+    bool exclusiveFullscreenActive{false};
+    bool blanked{false};
 };
 
 /// Platform-independent zero-copy GPU video presenter (Direct3D 11/12 / Vulkan / Metal).
@@ -65,6 +68,19 @@ public:
 
     [[nodiscard]] virtual core::Status present(const core::GpuVideoFrame& frame,
                                                const PresentHints& hints) = 0;
+
+    /// Immediately clears the swapchain backbuffer to pure black and presents (used on disconnect
+    /// or ViewScreen permission revocation so zero stale Host frames remain visible).
+    [[nodiscard]] virtual core::Status presentBlank(const PresentHints& hints) {
+        (void)hints;
+        return {};
+    }
+
+    /// Toggles DXGI exclusive fullscreen state on the embedded swapchain.
+    [[nodiscard]] virtual core::Status setExclusiveFullscreen(bool enabled) {
+        (void)enabled;
+        return {};
+    }
 
     virtual void updateCursor(const core::CursorMetadata& cursor) noexcept = 0;
 

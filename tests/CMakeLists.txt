@@ -30,6 +30,7 @@ if(WIN32)
         dec002_color_hdr_test.cpp
         dxgi_capture_test.cpp
         gpu_csc_test.cpp
+        guest_viewport_test.cpp
         hw_decoder_test.cpp
         nvenc_encoder_test.cpp
         ui_shell_test.cpp

@@ -1,0 +1,698 @@
+#include "remoteplay/ui/GuestStreamViewport.hpp"
+
+#include "remoteplay/core/Logging.hpp"
+#include "remoteplay/media/VideoRendererFactory.hpp"
+#include "remoteplay/ui/SdlDxgiOverlayHost.hpp"
+#include "remoteplay/ui/UiTheme.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <string>
+
+#ifdef _MSC_VER
+#pragma warning(push, 0)
+#endif
+// clang-format off
+#include <SDL3/SDL.h>
+#include <imgui.h>
+// clang-format on
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+namespace remoteplay::ui {
+
+namespace {
+
+[[nodiscard]] std::string toUpperTrimmed(std::string_view sv) {
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
+        sv.remove_prefix(1U);
+    }
+    while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
+        sv.remove_suffix(1U);
+    }
+    std::string out(sv);
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    return out;
+}
+
+[[nodiscard]] std::uint8_t modifiersFromSdl(SDL_Keymod mod) noexcept {
+    std::uint8_t bits = 0U;
+    if ((mod & SDL_KMOD_CTRL) != 0U) {
+        bits |= static_cast<std::uint8_t>(KeyModifier::Ctrl);
+    }
+    if ((mod & SDL_KMOD_ALT) != 0U) {
+        bits |= static_cast<std::uint8_t>(KeyModifier::Alt);
+    }
+    if ((mod & SDL_KMOD_SHIFT) != 0U) {
+        bits |= static_cast<std::uint8_t>(KeyModifier::Shift);
+    }
+    if ((mod & SDL_KMOD_GUI) != 0U) {
+        bits |= static_cast<std::uint8_t>(KeyModifier::Super);
+    }
+    return bits;
+}
+
+} // namespace
+
+std::string_view viewportDisplayModeName(ViewportDisplayMode mode) noexcept {
+    switch (mode) {
+    case ViewportDisplayMode::Windowed:
+        return "Windowed";
+    case ViewportDisplayMode::BorderlessFullscreen:
+        return "Borderless Fullscreen";
+    case ViewportDisplayMode::ExclusiveFullscreen:
+        return "Exclusive Fullscreen";
+    }
+    return "Windowed";
+}
+
+bool HotkeyChord::matches(std::uint8_t activeModifiers,
+                          std::string_view pressedKeyName) const noexcept {
+    if (!valid() || activeModifiers != modifiers) {
+        return false;
+    }
+    if (pressedKeyName.size() != keyName.size()) {
+        return false;
+    }
+    for (std::size_t i = 0U; i < keyName.size(); ++i) {
+        if (std::toupper(static_cast<unsigned char>(pressedKeyName[i])) !=
+            static_cast<unsigned char>(keyName[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::optional<HotkeyChord> parseHotkeyChord(std::string_view text) {
+    if (text.empty()) {
+        return std::nullopt;
+    }
+
+    HotkeyChord chord{};
+    std::size_t start = 0U;
+    while (start <= text.size()) {
+        std::size_t plus = text.find('+', start);
+        if (plus == std::string_view::npos) {
+            plus = text.size();
+        }
+        const std::string token = toUpperTrimmed(text.substr(start, plus - start));
+        if (!token.empty()) {
+            if (token == "CTRL" || token == "CONTROL") {
+                chord.modifiers |= static_cast<std::uint8_t>(KeyModifier::Ctrl);
+            } else if (token == "ALT") {
+                chord.modifiers |= static_cast<std::uint8_t>(KeyModifier::Alt);
+            } else if (token == "SHIFT") {
+                chord.modifiers |= static_cast<std::uint8_t>(KeyModifier::Shift);
+            } else if (token == "SUPER" || token == "WIN" || token == "CMD" || token == "META") {
+                chord.modifiers |= static_cast<std::uint8_t>(KeyModifier::Super);
+            } else {
+                if (!chord.keyName.empty()) {
+                    return std::nullopt; // multiple non-modifier keys invalid
+                }
+                chord.keyName = token;
+            }
+        }
+        if (plus == text.size()) {
+            break;
+        }
+        start = plus + 1U;
+    }
+
+    if (!chord.valid()) {
+        return std::nullopt;
+    }
+    return chord;
+}
+
+struct GuestStreamViewport::Impl {
+    GuestViewportConfig config{};
+    GuestViewportHudInfo hudInfo{};
+    ActionCallback onAction{};
+
+    SDL_Window* window{nullptr};
+    bool sdlVideoInit{false};
+    core::NativeWindowHandle windowHandle{};
+
+    std::unique_ptr<media::IGpuContext> gpuContext{};
+    std::unique_ptr<media::IVideoRenderer> renderer{};
+    ImGuiD3D11Overlay overlay{};
+
+    std::optional<HotkeyChord> releaseMouseChord{};
+    std::optional<HotkeyChord> toggleHudChord{};
+    std::optional<HotkeyChord> cycleFullscreenChord{};
+    std::optional<HotkeyChord> disconnectChord{};
+
+    ViewportDisplayMode currentMode{ViewportDisplayMode::Windowed};
+    bool cursorLocked{false};
+    bool hudVisible{true};
+    bool viewScreenGranted{true};
+    bool connected{true};
+    bool blanked{false};
+    bool windowClosed{false};
+    bool initialized{false};
+
+    void emitAction(ViewportAction action) {
+        if (onAction) {
+            onAction(action);
+        }
+    }
+
+    void drawInStreamOverlay() {
+        if (!overlay.isInitialized()) {
+            return;
+        }
+
+        const auto cyan = paletteForMode(session::AppMode::Guest);
+
+        if (blanked || !viewScreenGranted || !connected) {
+            // Centered clear status card over pure black backbuffer
+            const ImGuiViewport* vp = ImGui::GetMainViewport();
+            ImGui::SetNextWindowPos(
+                ImVec2(vp->Pos.x + vp->Size.x * 0.5F, vp->Pos.y + vp->Size.y * 0.5F),
+                ImGuiCond_Always, ImVec2(0.5F, 0.5F));
+            ImGui::SetNextWindowBgAlpha(0.88F);
+            constexpr ImGuiWindowFlags kBlankFlags =
+                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                ImGuiWindowFlags_NoNav;
+            if (ImGui::Begin("##ViewportBlankNotice", nullptr, kBlankFlags)) {
+                ImGui::TextColored(ImVec4(cyan.accent.r, cyan.accent.g, cyan.accent.b, 1.0F), "%s",
+                                   !viewScreenGranted ? "SCREEN VIEW PAUSED BY HOST"
+                                                      : "STREAM DISCONNECTED");
+                if (!hudInfo.blankReason.empty()) {
+                    ImGui::TextUnformatted(hudInfo.blankReason.c_str());
+                }
+            }
+            ImGui::End();
+            return;
+        }
+
+        if (!hudVisible) {
+            return;
+        }
+
+        ImGui::SetNextWindowPos(ImVec2(14.0F, 14.0F), ImGuiCond_Always);
+        ImGui::SetNextWindowBgAlpha(0.72F);
+        constexpr ImGuiWindowFlags kHudFlags =
+            ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+            ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+            ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
+        if (ImGui::Begin("##GuestStreamHud", nullptr, kHudFlags)) {
+            ImGui::TextColored(ImVec4(cyan.accent.r, cyan.accent.g, cyan.accent.b, 1.0F),
+                               "GUEST STREAM  |  %s  (%.*s)",
+                               hudInfo.hostName.empty() ? "Host" : hudInfo.hostName.c_str(),
+                               static_cast<int>(viewportDisplayModeName(currentMode).size()),
+                               viewportDisplayModeName(currentMode).data());
+            if (!hudInfo.codecSummary.empty()) {
+                ImGui::Text("%s  |  %.1f FPS  |  %.2f ms RTT  |  %u kbps",
+                            hudInfo.codecSummary.c_str(), hudInfo.fps, hudInfo.rttMs,
+                            hudInfo.bitrateKbps);
+            }
+            ImGui::TextDisabled("Input: %s  |  Release: %s  |  HUD: %s  |  Fullscreen: %s  |  "
+                                "Disconnect: %s",
+                                cursorLocked ? "LOCKED" : "FREE (Click to Grab)",
+                                config.hotkeys.releaseMouseChord.c_str(),
+                                config.hotkeys.toggleHudChord.c_str(),
+                                config.hotkeys.cycleFullscreenChord.c_str(),
+                                config.hotkeys.disconnectChord.c_str());
+        }
+        ImGui::End();
+    }
+
+    [[nodiscard]] core::Status clearAndPresentBlank(std::string_view reason) {
+        blanked = true;
+        hudInfo.blankReason = std::string(reason);
+        if (!renderer) {
+            return {};
+        }
+
+        const bool renderOverlay = overlay.isInitialized();
+        if (renderOverlay) {
+            overlay.beginFrame();
+            drawInStreamOverlay();
+        }
+        media::PresentHints hints{};
+        hints.allowTearing = config.allowTearingVrr;
+        hints.renderOverlayHud = renderOverlay;
+        return renderer->presentBlank(hints);
+    }
+
+    void applyCursorLockState(bool locked) noexcept {
+        if (cursorLocked == locked) {
+            return;
+        }
+        cursorLocked = locked;
+        if (window != nullptr) {
+            (void)SDL_SetWindowRelativeMouseMode(window, locked);
+            (void)SDL_SetWindowMouseGrab(window, locked);
+            (void)SDL_SetWindowKeyboardGrab(window, locked);
+        }
+        emitAction(locked ? ViewportAction::CursorLocked : ViewportAction::CursorReleased);
+    }
+
+    void teardown() noexcept {
+        if (window != nullptr && cursorLocked) {
+            (void)SDL_SetWindowRelativeMouseMode(window, false);
+            (void)SDL_SetWindowMouseGrab(window, false);
+            (void)SDL_SetWindowKeyboardGrab(window, false);
+            cursorLocked = false;
+        }
+
+        if (renderer) {
+            (void)renderer->setExclusiveFullscreen(false);
+            renderer->setOverlayCallback(nullptr);
+        }
+
+        overlay.shutdown();
+
+        if (renderer) {
+            renderer->shutdown();
+            renderer.reset();
+        }
+        if (gpuContext) {
+            gpuContext->shutdown();
+            gpuContext.reset();
+        }
+        if (window != nullptr) {
+            (void)SDL_SetWindowFullscreen(window, false);
+            SDL_DestroyWindow(window);
+            window = nullptr;
+        }
+        if (sdlVideoInit) {
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            sdlVideoInit = false;
+        }
+
+        windowHandle = {};
+        currentMode = ViewportDisplayMode::Windowed;
+        blanked = false;
+        windowClosed = false;
+        initialized = false;
+    }
+};
+
+GuestStreamViewport::GuestStreamViewport() : impl_(std::make_unique<Impl>()) {}
+
+GuestStreamViewport::~GuestStreamViewport() {
+    shutdown();
+}
+
+void GuestStreamViewport::setActionCallback(ActionCallback callback) {
+    impl_->onAction = std::move(callback);
+}
+
+core::Status GuestStreamViewport::initialize(const GuestViewportConfig& config,
+                                             std::unique_ptr<media::IGpuContext> gpuContext,
+                                             std::unique_ptr<media::IVideoRenderer> renderer) {
+    shutdown();
+
+    impl_->config = config;
+    impl_->hudVisible = config.showHudInitially;
+    impl_->viewScreenGranted = true;
+    impl_->connected = true;
+    impl_->blanked = false;
+    impl_->windowClosed = false;
+
+    impl_->releaseMouseChord = parseHotkeyChord(config.hotkeys.releaseMouseChord);
+    impl_->toggleHudChord = parseHotkeyChord(config.hotkeys.toggleHudChord);
+    impl_->cycleFullscreenChord = parseHotkeyChord(config.hotkeys.cycleFullscreenChord);
+    impl_->disconnectChord = parseHotkeyChord(config.hotkeys.disconnectChord);
+
+    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+        return core::makeError(core::ErrorCode::RendererError,
+                               std::string("SDL_InitSubSystem failed in GuestStreamViewport: ") +
+                                   SDL_GetError());
+    }
+    impl_->sdlVideoInit = true;
+
+    SDL_WindowFlags winFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (config.startHidden) {
+        winFlags |= SDL_WINDOW_HIDDEN;
+    }
+
+    impl_->window = SDL_CreateWindow(config.windowTitle.c_str(), static_cast<int>(config.width),
+                                     static_cast<int>(config.height), winFlags);
+    if (impl_->window == nullptr) {
+        shutdown();
+        return core::makeError(core::ErrorCode::RendererError,
+                               std::string("SDL_CreateWindow failed in GuestStreamViewport: ") +
+                                   SDL_GetError());
+    }
+
+    auto hwndRes = extractNativeWindowHandle(impl_->window);
+    if (!hwndRes.has_value()) {
+        shutdown();
+        return std::unexpected(std::move(hwndRes.error()));
+    }
+    impl_->windowHandle = *hwndRes;
+
+    impl_->gpuContext = gpuContext ? std::move(gpuContext) : media::createPlatformGpuContext();
+    if (!impl_->gpuContext) {
+        shutdown();
+        return core::makeError(core::ErrorCode::RendererError,
+                               "Failed to create platform IGpuContext for GuestStreamViewport");
+    }
+    if (!impl_->gpuContext->isInitialized()) {
+        if (auto st = impl_->gpuContext->initializeForMonitor(0U); !st.has_value()) {
+            shutdown();
+            return st;
+        }
+    }
+
+    impl_->renderer = renderer ? std::move(renderer) : media::createPlatformVideoRenderer();
+    if (!impl_->renderer) {
+        shutdown();
+        return core::makeError(core::ErrorCode::RendererError,
+                               "Failed to create platform IVideoRenderer for GuestStreamViewport");
+    }
+
+    int pixW = static_cast<int>(config.width);
+    int pixH = static_cast<int>(config.height);
+    (void)SDL_GetWindowSizeInPixels(impl_->window, &pixW, &pixH);
+
+    media::VideoRendererConfig rendCfg{};
+    rendCfg.viewportWidth = static_cast<std::uint32_t>(std::max(1, pixW));
+    rendCfg.viewportHeight = static_cast<std::uint32_t>(std::max(1, pixH));
+    rendCfg.allowTearingVrr = config.allowTearingVrr;
+    rendCfg.requireNative1to1 = config.requireNative1to1;
+    rendCfg.enableHdr10 = config.enableHdr10;
+    rendCfg.prefer10BitOutput = config.prefer10BitOutput;
+
+    if (auto st = impl_->renderer->initialize(impl_->windowHandle,
+                                              impl_->gpuContext->nativeDevice(), rendCfg);
+        !st.has_value()) {
+        shutdown();
+        return st;
+    }
+
+    // Wire zero-copy same-pass Dear ImGui overlay into the active D3D11 backbuffer pass
+    if (auto ovSt = impl_->overlay.initialize(impl_->window, impl_->gpuContext->nativeDevice());
+        ovSt.has_value()) {
+        impl_->renderer->setOverlayCallback([this](const media::OverlayRenderTarget& target) {
+            impl_->overlay.renderInActivePass(target);
+        });
+    }
+
+    impl_->initialized = true;
+
+    if (config.displayMode != ViewportDisplayMode::Windowed) {
+        if (auto dmSt = setDisplayMode(config.displayMode); !dmSt.has_value()) {
+            RP_LOG_WARN(core::LogCategory::Ui,
+                        "Initial display mode '{}' unavailable; staying Windowed: {}",
+                        viewportDisplayModeName(config.displayMode), dmSt.error().message);
+        }
+    }
+
+    RP_LOG_INFO(core::LogCategory::Ui,
+                "GuestStreamViewport initialized ({}x{}, mode={}, zero-copy DXGI Flip-Model)",
+                rendCfg.viewportWidth, rendCfg.viewportHeight,
+                viewportDisplayModeName(impl_->currentMode));
+    return {};
+}
+
+void GuestStreamViewport::setHudInfo(const GuestViewportHudInfo& info) {
+    impl_->hudInfo = info;
+}
+
+core::Status GuestStreamViewport::setDisplayMode(ViewportDisplayMode mode) {
+    if (!impl_->initialized || impl_->window == nullptr || !impl_->renderer) {
+        return core::makeError(core::ErrorCode::NotInitialized,
+                               "GuestStreamViewport is not initialized");
+    }
+    if (mode == impl_->currentMode) {
+        return {};
+    }
+
+    // Always exit Exclusive Fullscreen cleanly before switching modes
+    if (impl_->currentMode == ViewportDisplayMode::ExclusiveFullscreen) {
+        (void)impl_->renderer->setExclusiveFullscreen(false);
+    }
+
+    switch (mode) {
+    case ViewportDisplayMode::Windowed: {
+        (void)SDL_SetWindowFullscreen(impl_->window, false);
+        break;
+    }
+    case ViewportDisplayMode::BorderlessFullscreen: {
+        (void)SDL_SetWindowFullscreenMode(impl_->window, nullptr);
+        if (!SDL_SetWindowFullscreen(impl_->window, true)) {
+            return core::makeError(core::ErrorCode::RendererError,
+                                   std::string("SDL_SetWindowFullscreen(borderless) failed: ") +
+                                       SDL_GetError());
+        }
+        break;
+    }
+    case ViewportDisplayMode::ExclusiveFullscreen: {
+        (void)SDL_SetWindowFullscreen(impl_->window, true);
+        if (auto st = impl_->renderer->setExclusiveFullscreen(true); !st.has_value()) {
+            // Graceful fallback to Borderless DirectFlip (still 0 extra compositor copies!)
+            RP_LOG_WARN(core::LogCategory::Ui,
+                        "DXGI Exclusive Fullscreen unavailable ({}); falling back to Borderless "
+                        "DirectFlip",
+                        st.error().message);
+            impl_->currentMode = ViewportDisplayMode::BorderlessFullscreen;
+            impl_->emitAction(ViewportAction::DisplayModeChanged);
+            return st;
+        }
+        break;
+    }
+    }
+
+    impl_->currentMode = mode;
+
+    int pixW = 0;
+    int pixH = 0;
+    if (SDL_GetWindowSizeInPixels(impl_->window, &pixW, &pixH) && pixW > 0 && pixH > 0) {
+        (void)impl_->renderer->resize(static_cast<std::uint32_t>(pixW),
+                                      static_cast<std::uint32_t>(pixH));
+    }
+
+    impl_->emitAction(ViewportAction::DisplayModeChanged);
+    return {};
+}
+
+core::Status GuestStreamViewport::resize(std::uint32_t width, std::uint32_t height) {
+    if (!impl_->initialized || !impl_->renderer) {
+        return core::makeError(core::ErrorCode::NotInitialized,
+                               "GuestStreamViewport is not initialized");
+    }
+    if (width == 0U || height == 0U) {
+        return core::makeError(core::ErrorCode::InvalidArgument,
+                               "Viewport resize dimensions must be non-zero");
+    }
+    if (impl_->window != nullptr && impl_->currentMode == ViewportDisplayMode::Windowed) {
+        (void)SDL_SetWindowSize(impl_->window, static_cast<int>(width), static_cast<int>(height));
+    }
+    return impl_->renderer->resize(width, height);
+}
+
+void GuestStreamViewport::setCursorLocked(bool locked) noexcept {
+    if (!impl_->initialized) {
+        return;
+    }
+    if (locked && (!impl_->connected || !impl_->viewScreenGranted)) {
+        return; // Never lock cursor on a disconnected or ViewScreen-revoked canvas
+    }
+    impl_->applyCursorLockState(locked);
+}
+
+void GuestStreamViewport::handleFocusChanged(bool focused) noexcept {
+    if (!impl_->initialized) {
+        return;
+    }
+    if (!focused) {
+        // Automatic cursor unlock on focus loss so Alt-Tab / UAC never traps the user's mouse
+        impl_->applyCursorLockState(false);
+    }
+}
+
+bool GuestStreamViewport::processKeyChord(std::uint8_t activeModifiers, std::string_view keyName) {
+    if (!impl_->initialized) {
+        return false;
+    }
+
+    if (impl_->releaseMouseChord.has_value() &&
+        impl_->releaseMouseChord->matches(activeModifiers, keyName)) {
+        impl_->applyCursorLockState(false);
+        return true;
+    }
+    if (impl_->toggleHudChord.has_value() &&
+        impl_->toggleHudChord->matches(activeModifiers, keyName)) {
+        impl_->hudVisible = !impl_->hudVisible;
+        impl_->emitAction(ViewportAction::HudToggled);
+        return true;
+    }
+    if (impl_->cycleFullscreenChord.has_value() &&
+        impl_->cycleFullscreenChord->matches(activeModifiers, keyName)) {
+        const auto nextMode = (impl_->currentMode == ViewportDisplayMode::Windowed)
+                                  ? ViewportDisplayMode::BorderlessFullscreen
+                                  : ViewportDisplayMode::Windowed;
+        (void)setDisplayMode(nextMode);
+        return true;
+    }
+    if (impl_->disconnectChord.has_value() &&
+        impl_->disconnectChord->matches(activeModifiers, keyName)) {
+        impl_->applyCursorLockState(false);
+        impl_->emitAction(ViewportAction::DisconnectRequested);
+        return true;
+    }
+    return false;
+}
+
+core::Status GuestStreamViewport::setViewScreenGranted(bool granted) {
+    if (!impl_->initialized) {
+        return core::makeError(core::ErrorCode::NotInitialized,
+                               "GuestStreamViewport is not initialized");
+    }
+    impl_->viewScreenGranted = granted;
+    impl_->hudInfo.viewScreenGranted = granted;
+
+    if (!granted) {
+        // Instant cursor unlock + immediate pure-black swapchain clear
+        impl_->applyCursorLockState(false);
+        return impl_->clearAndPresentBlank("Host revoked ViewScreen permission.");
+    }
+
+    if (impl_->connected) {
+        impl_->blanked = false;
+        impl_->hudInfo.blankReason.clear();
+    }
+    return {};
+}
+
+core::Status GuestStreamViewport::notifyDisconnected(std::string_view reason) {
+    if (!impl_->initialized) {
+        return core::makeError(core::ErrorCode::NotInitialized,
+                               "GuestStreamViewport is not initialized");
+    }
+    impl_->connected = false;
+    impl_->hudInfo.connected = false;
+    impl_->applyCursorLockState(false);
+    return impl_->clearAndPresentBlank(reason);
+}
+
+core::Status GuestStreamViewport::presentFrame(const core::GpuVideoFrame& frame) {
+    if (!impl_->initialized || !impl_->renderer) {
+        return core::makeError(core::ErrorCode::NotInitialized,
+                               "GuestStreamViewport is not initialized");
+    }
+
+    // Never display stale or unauthorized video frames while disconnected or ViewScreen revoked
+    if (!impl_->connected || !impl_->viewScreenGranted || impl_->blanked) {
+        return {};
+    }
+
+    const bool renderOverlay = impl_->overlay.isInitialized() && impl_->hudVisible;
+    if (renderOverlay) {
+        impl_->overlay.beginFrame();
+        impl_->drawInStreamOverlay();
+    }
+
+    media::PresentHints hints{};
+    hints.allowTearing = impl_->config.allowTearingVrr;
+    hints.renderOverlayHud = renderOverlay;
+    return impl_->renderer->present(frame, hints);
+}
+
+bool GuestStreamViewport::pumpEvents() {
+    if (!impl_->initialized || impl_->windowClosed) {
+        return false;
+    }
+
+    SDL_Event ev{};
+    while (SDL_PollEvent(&ev)) {
+        (void)impl_->overlay.processEvent(&ev);
+
+        switch (ev.type) {
+        case SDL_EVENT_QUIT:
+        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+            impl_->windowClosed = true;
+            impl_->applyCursorLockState(false);
+            impl_->emitAction(ViewportAction::WindowClosed);
+            return false;
+
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: {
+            const auto w = static_cast<std::uint32_t>(std::max(1, ev.window.data1));
+            const auto h = static_cast<std::uint32_t>(std::max(1, ev.window.data2));
+            (void)impl_->renderer->resize(w, h);
+            break;
+        }
+
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+        case SDL_EVENT_WINDOW_MINIMIZED:
+            handleFocusChanged(false);
+            break;
+
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            handleFocusChanged(true);
+            break;
+
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            if (impl_->config.autoLockCursorOnFocus && !impl_->cursorLocked && impl_->connected &&
+                impl_->viewScreenGranted) {
+                setCursorLocked(true);
+            }
+            break;
+
+        case SDL_EVENT_KEY_DOWN: {
+            const char* name = SDL_GetKeyName(ev.key.key);
+            if (name != nullptr && name[0] != '\0') {
+                (void)processKeyChord(modifiersFromSdl(ev.key.mod), name);
+            }
+            break;
+        }
+
+        default:
+            break;
+        }
+    }
+
+    return !impl_->windowClosed;
+}
+
+void GuestStreamViewport::shutdown() noexcept {
+    if (impl_) {
+        impl_->teardown();
+    }
+}
+
+bool GuestStreamViewport::isInitialized() const noexcept {
+    return impl_ && impl_->initialized;
+}
+
+ViewportDisplayMode GuestStreamViewport::displayMode() const noexcept {
+    return impl_ ? impl_->currentMode : ViewportDisplayMode::Windowed;
+}
+
+bool GuestStreamViewport::isCursorLocked() const noexcept {
+    return impl_ && impl_->cursorLocked;
+}
+
+bool GuestStreamViewport::isHudVisible() const noexcept {
+    return impl_ && impl_->hudVisible;
+}
+
+bool GuestStreamViewport::isBlanked() const noexcept {
+    return impl_ && impl_->blanked;
+}
+
+bool GuestStreamViewport::isZeroCopyFlipModel() const noexcept {
+    return impl_ && impl_->initialized && impl_->renderer != nullptr;
+}
+
+media::RendererStats GuestStreamViewport::rendererStats() const noexcept {
+    return (impl_ && impl_->renderer) ? impl_->renderer->stats() : media::RendererStats{};
+}
+
+core::NativeGpuDeviceHandle GuestStreamViewport::nativeGpuDevice() const noexcept {
+    return (impl_ && impl_->gpuContext) ? impl_->gpuContext->nativeDevice()
+                                        : core::NativeGpuDeviceHandle{};
+}
+
+core::NativeWindowHandle GuestStreamViewport::nativeWindowHandle() const noexcept {
+    return impl_ ? impl_->windowHandle : core::NativeWindowHandle{};
+}
+
+} // namespace remoteplay::ui

@@ -2,7 +2,7 @@
 
 > **Baseline Architecture Reference:** [RemotePlay_Project_Architecture.md](RemotePlay_Project_Architecture.md)  
 > **Document Type:** Engineering Requirements Analysis & Feature Backlog  
-> **Project Status:** Active (`20 / 54` features implemented — Phase 0 complete; Phase 1 `CAP-001`, `CAP-003`, `ENC-001`, `ENC-002`, `DEC-001`, `DEC-002`, `DEC-003`, `NET-001`, `NET-002`, `NET-003`, `NET-004`, `SES-001`, `SEC-001`, `SEC-002`, `UIX-001` complete)  
+> **Project Status:** Active (`21 / 54` features implemented — Phase 0 complete (5/5); **Phase 1 complete (16/16)**!)  
 > **Primary Platform:** Windows-first (C++20/23, SDL3 + Dear ImGui, Direct3D 11/12, FFmpeg + Direct NVENC), cross-platform-ready interfaces for Linux & macOS
 
 ---
@@ -229,7 +229,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `SES-004` | Host Virtual Display & Auto-Resolution/Refresh Matching | Host | Phase 7 | P2 | `CAP-002`, `SES-001` | `Not Started` |
 | `UIX-001` | Unified SDL3 + Dear ImGui Shell, Host/Guest Mode Switcher & Tray | Dual-Mode | Phase 1 | P0 | `FND-003` | `Done` |
 | `UIX-002` | Host Control Center UI (Guests, Approvals, Live Permissions, Kill Switch) | Host | Phase 2 | P0 | `UIX-001`, `SES-001`, `SEC-004`, `SEC-005` | `Not Started` |
-| `UIX-003` | Guest Stream Viewport (Embedded DXGI Surface, Fullscreen & Input Grab) | Guest | Phase 1 | P0 | `UIX-001`, `SES-001`, `DEC-003` | `Not Started` |
+| `UIX-003` | Guest Stream Viewport (Embedded DXGI Surface, Fullscreen & Input Grab) | Guest | Phase 1 | P0 | `UIX-001`, `SES-001`, `DEC-003` | `Done` |
 | `UIX-004` | Quality & Performance Settings Panel (Lossless/4:4:4/HDR/Audio Profiles) | Dual-Mode | Phase 3 | P1 | `UIX-001`, `SES-001`, `AUD-002`, `ENC-001` | `Not Started` |
 | `UIX-005` | Real-Time In-Stream Telemetry HUD & Quality Degradation Warnings | Guest | Phase 3 | P1 | `UIX-003`, `TEL-001`, `TEL-002` | `Not Started` |
 | `TEL-001` | Stage-by-Stage Pipeline Timestamping & Glass-to-Glass Latency Profiler | Dual-Mode | Phase 3 | P0 | `CAP-001`, `ENC-001`, `DEC-001`, `NET-003` | `Not Started` |
@@ -939,7 +939,7 @@ flowchart TD
   - Every permission toggle and disconnect action reflects immediately in UI and triggers Host enforcement in `< 10 ms`.
 
 #### `UIX-003` — Guest Stream Viewport (Native Embedded DXGI Surface, Fullscreen & Input Grab)
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Guest` | **Phase:** `Phase 1` | **Priority:** `P0`
 - **Dependencies:** `UIX-001`, `SES-001`, `DEC-003` *(integrates `DEC-004` & `INP-002` as completed)*
 - **What Needs to Be Done:**
