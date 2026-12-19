@@ -14,6 +14,7 @@ set(
     mock_pipeline_test.cpp
     peer_connection_test.cpp
     rtp_media_transport_test.cpp
+    session_state_negotiation_test.cpp
     single_instance_test.cpp
     smoke_test.cpp
     test_alloc_tracker.cpp

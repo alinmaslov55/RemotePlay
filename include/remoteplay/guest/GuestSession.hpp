@@ -1,0 +1,122 @@
+#pragma once
+
+#include "remoteplay/core/Error.hpp"
+#include "remoteplay/core/Ids.hpp"
+#include "remoteplay/core/MediaTypes.hpp"
+#include "remoteplay/core/NativeHandles.hpp"
+#include "remoteplay/media/GpuContext.hpp"
+#include "remoteplay/media/IAudioRenderer.hpp"
+#include "remoteplay/media/IVideoDecoder.hpp"
+#include "remoteplay/media/IVideoRenderer.hpp"
+#include "remoteplay/protocol/LanDiscoveryProtocol.hpp"
+#include "remoteplay/protocol/SessionControlProtocol.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace remoteplay::guest {
+
+/// Injectable media & display components for GuestSession.
+/// Any omitted component defaults to the platform-native Phase 1 Windows implementation.
+struct GuestSessionDependencies {
+    std::unique_ptr<media::IGpuContext> gpuContext{};
+    std::unique_ptr<media::IVideoDecoder> videoDecoder{};
+    std::unique_ptr<media::IVideoRenderer> videoRenderer{};
+    std::unique_ptr<media::IAudioRenderer> audioRenderer{};
+    core::NativeWindowHandle windowHandle{};
+    std::optional<media::DisplayOutputInfo> displayOverride{};
+    std::optional<media::DecoderCapabilities> decoderCapabilitiesOverride{};
+    protocol::AudioCapabilityWire audioCapabilities{};
+};
+
+/// Configuration for a single Guest streaming session lifecycle.
+struct GuestSessionConfig {
+    core::DeviceId guestDeviceId{};
+    std::string guestDeviceName{"RemotePlay-Guest"};
+    core::QualityPolicy qualityPolicy{};
+    bool enableMdns{true};
+    bool enableUdpBeacon{true};
+    std::uint16_t udpBeaconPort{protocol::kDefaultLanBeaconPort};
+    std::uint32_t discoveryTimeoutMs{1500U};
+    std::uint32_t handshakeTimeoutMs{2000U};
+    bool enableHeartbeatMonitor{true};
+    std::uint32_t heartbeatDeadTimeoutMs{1500U};
+    std::size_t maxEncodedFrameBytes{1U * 1024U * 1024U}; ///< Pre-allocated ring buffer size
+};
+
+struct GuestSessionStats {
+    protocol::SessionState state{protocol::SessionState::Idle};
+    std::uint32_t reconfigureEpoch{0U};
+    std::uint64_t videoPacketsReceived{0U};
+    std::uint64_t framesDecoded{0U};
+    std::uint64_t framesPresented{0U};
+    std::uint64_t audioFramesRendered{0U};
+    std::uint64_t renderMailboxDrops{0U};
+    std::size_t activeThreads{0U};
+    std::size_t activeResources{0U};
+    std::string lastExplanation{};
+};
+
+/// Full Guest-side dual-mode session orchestrator managing the 7-state machine,
+/// offline LAN discovery / direct TLS 1.3 handshake, control-channel capability exchange,
+/// SRTP/FEC -> Hardware Decode -> Flip-Model Render (+ optional Audio) pipeline,
+/// live reconfigure, and deterministic reverse-order teardown.
+class GuestSession final {
+public:
+    using StateChangedCallback = protocol::SessionStateMachine::StateChangedCallback;
+    using ConfigCommittedCallback = std::function<void(const protocol::NegotiatedConfigCommit&)>;
+    using NegotiationRejectedCallback = std::function<void(std::string_view explanation)>;
+
+    GuestSession();
+    ~GuestSession();
+
+    GuestSession(const GuestSession&) = delete;
+    GuestSession& operator=(const GuestSession&) = delete;
+    GuestSession(GuestSession&&) = delete;
+    GuestSession& operator=(GuestSession&&) = delete;
+
+    void setStateChangedCallback(StateChangedCallback callback);
+    void setConfigCommittedCallback(ConfigCommittedCallback callback);
+    void setNegotiationRejectedCallback(NegotiationRejectedCallback callback);
+
+    /// Discovers a LAN Host automatically via mDNS / UDP multicast (optionally filtering by
+    /// `expectedHostDeviceId`), then executes pinned TLS 1.3 + LanDirectOnly handshake and
+    /// enters control-channel negotiation.
+    [[nodiscard]] core::Status
+    connectViaLanDiscovery(const GuestSessionConfig& config, GuestSessionDependencies deps = {},
+                           std::optional<core::DeviceId> expectedHostDeviceId = {});
+
+    /// Connects directly to a known LAN Host address/port with optional SHA-256 TLS pinning
+    /// (Idle -> Handshaking -> Negotiating -> Streaming).
+    [[nodiscard]] core::Status connectDirect(const GuestSessionConfig& config,
+                                             std::string_view hostAddress, std::uint16_t hostPort,
+                                             std::optional<std::string> expectedTlsFingerprint = {},
+                                             GuestSessionDependencies deps = {});
+
+    /// Requests a live mid-session quality policy change from the Host over `control`.
+    [[nodiscard]] core::Status requestReconfigure(const core::QualityPolicy& newPolicy);
+
+    /// Requests an immediate IDR keyframe from the Host over `control`.
+    [[nodiscard]] core::Status requestKeyframe();
+
+    /// Gracefully notifies Host, stops all worker threads, releases GPU & network resources
+    /// in strict reverse order, and transitions to Terminated.
+    void stop() noexcept;
+
+    [[nodiscard]] protocol::SessionState state() const noexcept;
+    [[nodiscard]] std::optional<protocol::NegotiatedConfigCommit> activeCommit() const;
+    [[nodiscard]] GuestSessionStats stats() const;
+    [[nodiscard]] std::size_t activeThreadCount() const noexcept;
+    [[nodiscard]] std::size_t activeResourceCount() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace remoteplay::guest

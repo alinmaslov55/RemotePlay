@@ -36,6 +36,7 @@ add_library(
         protocol/LanDiscoveryProtocol.cpp
         protocol/ProtocolStub.cpp
         protocol/ReedSolomonFec.cpp
+        protocol/SessionControlProtocol.cpp
 )
 add_library(RemotePlay::Protocol ALIAS rp_protocol)
 target_include_directories(rp_protocol PUBLIC "${RP_INCLUDE_DIR}")
@@ -64,6 +65,7 @@ set(
     media/BitstreamMetadata.cpp
     media/FidelityProfiles.cpp
     media/MediaStub.cpp
+    media/SessionFidelityNegotiator.cpp
 )
 set(RP_GENERATED_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")
 if(WIN32)
@@ -150,6 +152,7 @@ target_link_libraries(
     rp_media
     PUBLIC
         RemotePlay::Core
+        RemotePlay::Protocol
     PRIVATE
         Opus::opus
         ${FFMPEG_LIBRARIES}
@@ -214,7 +217,7 @@ target_link_libraries(
 )
 
 # 7. rp_host (isolated Host engine)
-add_library(rp_host STATIC host/HostEngine.cpp host/HostStub.cpp)
+add_library(rp_host STATIC host/HostEngine.cpp host/HostSession.cpp host/HostStub.cpp)
 add_library(RemotePlay::Host ALIAS rp_host)
 target_include_directories(rp_host PUBLIC "${RP_INCLUDE_DIR}")
 target_link_libraries(
@@ -229,7 +232,7 @@ target_link_libraries(
 )
 
 # 8. rp_guest (isolated Guest engine)
-add_library(rp_guest STATIC guest/GuestEngine.cpp guest/GuestStub.cpp)
+add_library(rp_guest STATIC guest/GuestEngine.cpp guest/GuestSession.cpp guest/GuestStub.cpp)
 add_library(RemotePlay::Guest ALIAS rp_guest)
 target_include_directories(rp_guest PUBLIC "${RP_INCLUDE_DIR}")
 target_link_libraries(

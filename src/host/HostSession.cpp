@@ -1,0 +1,1067 @@
+#include "remoteplay/host/HostSession.hpp"
+
+#include "remoteplay/core/Clock.hpp"
+#include "remoteplay/core/Logging.hpp"
+#include "remoteplay/core/StoppableWorker.hpp"
+#include "remoteplay/core/TripleBufferMailbox.hpp"
+#include "remoteplay/core/WaitableSignal.hpp"
+#include "remoteplay/media/EncoderCapabilityRegistry.hpp"
+#include "remoteplay/media/VideoCaptureFactory.hpp"
+#include "remoteplay/media/VideoEncoderFactory.hpp"
+#include "remoteplay/network/DataChannelMultiplexer.hpp"
+#include "remoteplay/network/LanDirectSignaling.hpp"
+#include "remoteplay/network/LanDiscovery.hpp"
+#include "remoteplay/network/NetworkRuntime.hpp"
+#include "remoteplay/network/PeerConnection.hpp"
+#include "remoteplay/network/RtpMediaTransport.hpp"
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <stop_token>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace remoteplay::host {
+
+namespace {
+
+constexpr std::uint32_t kDefaultVideoSsrc = 0x52505601U;
+constexpr std::uint32_t kDefaultAudioSsrc = 0x52504101U;
+
+[[nodiscard]] core::SessionId generateDefaultSessionId() noexcept {
+    std::array<std::uint8_t, core::SessionId::kSize> bytes{};
+    const auto now = static_cast<std::uint64_t>(core::nowNs());
+    for (std::size_t i = 0; i < 8U; ++i) {
+        bytes[i] = static_cast<std::uint8_t>((now >> (i * 8U)) & 0xFFU);
+        bytes[i + 8U] =
+            static_cast<std::uint8_t>(((now ^ 0xA55A5AA5F00DBABEU) >> (i * 8U)) & 0xFFU);
+    }
+    return core::SessionId(bytes);
+}
+
+[[nodiscard]] std::uint32_t buildLanCapabilityMask(const media::EncoderCapabilities& caps,
+                                                   const media::DisplayOutputInfo& disp) noexcept {
+    std::uint32_t mask = 0U;
+    if (caps.supports444) {
+        mask |= protocol::kLanCapYuv444;
+    }
+    if (caps.supports10Bit) {
+        mask |= protocol::kLanCap10Bit;
+    }
+    if (disp.colorSpace.hdr.enabled) {
+        mask |= protocol::kLanCapHdr10;
+    }
+    if (caps.supportsBitExactLossless) {
+        mask |= protocol::kLanCapLossless;
+    }
+    return mask;
+}
+
+} // namespace
+
+struct HostSession::Impl {
+    enum class EventKind : std::uint8_t {
+        TransportReady = 1,
+        ControlPayload = 2,
+        UserReconfigure = 3,
+        DeadPeer = 4,
+    };
+
+    struct ControlEvent {
+        EventKind kind{EventKind::TransportReady};
+        std::vector<std::byte> bytes{};
+        core::QualityPolicy newPolicy{};
+        std::optional<media::DisplayOutputInfo> newDisplay{};
+        network::DeadPeerReason deadReason{network::DeadPeerReason::None};
+    };
+
+    protocol::SessionStateMachine stateMachine{};
+    HostSessionConfig config{};
+    HostSessionDependencies deps{};
+
+    media::DisplayOutputInfo activeDisplay{};
+    media::EncoderCapabilities encoderCaps{};
+    std::optional<protocol::GuestCapabilitiesResponse> lastGuestCaps{};
+    std::optional<media::NegotiatedPipelineConfig> negotiated{};
+    std::string lastExplanation{};
+    std::uint32_t reconfigureEpoch{0U};
+    std::uint32_t pendingAckEpoch{0U};
+
+    // Callbacks (guarded by cbMutex)
+    mutable std::mutex cbMutex{};
+    NegotiatedCallback onNegotiatedCb{};
+    NegotiationRejectedCallback onRejectedCb{};
+
+    // Snapshot guard for cross-thread getters
+    mutable std::mutex stateMutex{};
+
+    // Networking stack
+    network::LanDirectSignalingServer signalingServer{};
+    network::LanHostAdvertiser advertiser{};
+    std::unique_ptr<network::PeerConnection> peerConnection{};
+    std::shared_ptr<network::MediaTrack> videoTrack{};
+    network::DataChannelMultiplexer dataMux{};
+    network::MediaTransportSender mediaSender{};
+    bool mediaSenderInitialized{false};
+    bool captureInitialized{false};
+    bool cscInitialized{false};
+    bool encoderInitialized{false};
+    bool audioRunning{false};
+
+    // Pipeline workers & zero-copy Latest-Frame-Wins handoff
+    core::TripleBufferMailbox<core::GpuVideoFrame> captureMailbox{};
+    core::WaitableSignal captureSignal{};
+    core::StoppableWorker captureWorker{};
+    core::StoppableWorker encodeWorker{};
+    std::atomic<bool> streamingActive{false};
+    std::atomic<bool> forceIdrRequested{false};
+    std::atomic<std::uint64_t> pendingInvalidateFrame{0U};
+
+    // Telemetry counters
+    std::atomic<std::uint64_t> framesCaptured{0U};
+    std::atomic<std::uint64_t> framesEncoded{0U};
+    std::atomic<std::uint64_t> audioFramesSent{0U};
+    std::atomic<std::uint64_t> pliCount{0U};
+    std::atomic<std::uint64_t> rpiCount{0U};
+
+    // Readiness tracking for Handshaking -> Negotiating
+    std::atomic<bool> channelsOpen{false};
+    std::atomic<bool> trackOpen{false};
+    std::atomic<bool> offerSentForSession{false};
+
+    // Dedicated serialized event coordinator thread (avoids blocking libdatachannel callbacks)
+    std::mutex eventMutex{};
+    std::condition_variable eventCv{};
+    std::deque<ControlEvent> eventQueue{};
+    std::jthread eventThread{};
+    std::atomic<bool> stopping{false};
+
+    void enqueueEvent(ControlEvent ev) {
+        if (stopping.load(std::memory_order_acquire)) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(eventMutex);
+            eventQueue.push_back(std::move(ev));
+        }
+        eventCv.notify_one();
+    }
+
+    void maybeSignalTransportReady() {
+        if (channelsOpen.load(std::memory_order_acquire) &&
+            trackOpen.load(std::memory_order_acquire) &&
+            !offerSentForSession.exchange(true, std::memory_order_acq_rel)) {
+            ControlEvent ev{};
+            ev.kind = EventKind::TransportReady;
+            enqueueEvent(std::move(ev));
+        }
+    }
+
+    void stopStreamingWorkers() noexcept {
+        streamingActive.store(false, std::memory_order_release);
+        if (audioRunning && deps.audioCapture) {
+            deps.audioCapture->stop();
+            audioRunning = false;
+        }
+        captureWorker.requestStop();
+        encodeWorker.requestStop();
+        captureSignal.notifyAll();
+        captureWorker.stopAndJoin();
+        encodeWorker.stopAndJoin();
+    }
+
+    [[nodiscard]] core::Status sendHostCapabilitiesOffer() {
+        protocol::HostCapabilitiesOffer offer{};
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            offer = media::buildHostCapabilitiesOffer(
+                config.sessionId, config.hostDeviceId, activeDisplay, encoderCaps,
+                deps.audioCapabilities, config.qualityPolicy, config.maxBandwidthKbps);
+        }
+        std::array<std::byte, 512> buf{};
+        const std::size_t written = protocol::serializeHostCapabilitiesOffer(buf, offer);
+        if (written == 0U) {
+            return core::makeError(core::ErrorCode::InternalError,
+                                   "Failed to serialize HostCapabilitiesOffer");
+        }
+        return dataMux.send(protocol::DataChannelKind::Control,
+                            std::span<const std::byte>(buf.data(), written));
+    }
+
+    void sendCommitRejection(const std::string& reason) {
+        protocol::NegotiatedConfigCommit reject{};
+        reject.sessionId = config.sessionId;
+        reject.reconfigureEpoch = reconfigureEpoch + 1U;
+        reject.accepted = false;
+        reject.hardwareMismatchDetected = true;
+        reject.explanation = reason;
+
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            lastExplanation = reason;
+        }
+
+        std::array<std::byte, 2048> buf{};
+        const std::size_t n = protocol::serializeNegotiatedConfigCommit(buf, reject);
+        if (n > 0U) {
+            (void)dataMux.send(protocol::DataChannelKind::Control,
+                               std::span<const std::byte>(buf.data(), n));
+        }
+
+        NegotiationRejectedCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(cbMutex);
+            cb = onRejectedCb;
+        }
+        if (cb) {
+            cb(reason);
+        }
+        (void)stateMachine.transitionTo(protocol::SessionState::Terminated, reason);
+    }
+
+    [[nodiscard]] core::Status configureMediaPipeline(const media::NegotiatedPipelineConfig& cfg) {
+        const core::NativeGpuDeviceHandle gpuDev =
+            deps.gpuContext ? deps.gpuContext->nativeDevice() : core::NativeGpuDeviceHandle{};
+
+        // 1. Capture init (idempotent across reconfigure)
+        if (!captureInitialized && deps.videoCapture) {
+            media::VideoCaptureConfig capCfg{};
+            capCfg.monitorIndex = config.monitorIndex;
+            capCfg.captureCursorMetadata = true;
+            capCfg.excludeSelfWindows = true;
+            capCfg.useInternalTextureRing = true;
+            if (auto st = deps.videoCapture->initialize(gpuDev, capCfg); !st.has_value()) {
+                return st;
+            }
+            captureInitialized = true;
+        }
+
+        // 2. GPU Color Processor init or reconfigure
+        if (deps.colorProcessor) {
+            if (!cscInitialized) {
+                if (auto st = deps.colorProcessor->initialize(gpuDev, cfg.hostColorProcessConfig);
+                    !st.has_value()) {
+                    return st;
+                }
+                cscInitialized = true;
+            } else {
+                if (auto st = deps.colorProcessor->reconfigure(cfg.hostColorProcessConfig);
+                    !st.has_value()) {
+                    return st;
+                }
+            }
+        }
+
+        // 3. Hardware Video Encoder init or reconfigure
+        if (deps.videoEncoder) {
+            if (!encoderInitialized) {
+                if (auto st = deps.videoEncoder->initialize(gpuDev, cfg.videoProfile);
+                    !st.has_value()) {
+                    return st;
+                }
+                encoderInitialized = true;
+            } else {
+                if (auto st = deps.videoEncoder->reconfigure(cfg.videoProfile); !st.has_value()) {
+                    return st;
+                }
+            }
+        }
+
+        // 4. MediaTransportSender (zero-copy RTP + Cauchy RS FEC + Pacer)
+        if (!mediaSenderInitialized) {
+            network::MediaTransportSenderConfig txCfg{};
+            txCfg.videoSsrc = kDefaultVideoSsrc;
+            txCfg.audioSsrc = kDefaultAudioSsrc;
+            txCfg.mtuBytes = 1200U;
+            txCfg.pacer.enabled = config.enablePacketPacing;
+            txCfg.fec.minParityShards = 2U;
+
+            auto st = mediaSender.initialize(
+                txCfg, [this](std::span<const std::byte> rtpPkt, network::TrafficClass) {
+                    if (videoTrack && videoTrack->isOpen()) {
+                        (void)videoTrack->sendRtpPacket(rtpPkt);
+                    }
+                });
+            if (!st.has_value()) {
+                return st;
+            }
+
+            mediaSender.onPliRequested([this](std::uint32_t) {
+                pliCount.fetch_add(1U, std::memory_order_relaxed);
+                forceIdrRequested.store(true, std::memory_order_release);
+                if (deps.videoEncoder) {
+                    deps.videoEncoder->requestIdr();
+                }
+            });
+            mediaSender.onRpiRequested([this](std::uint32_t corruptedFrameId, std::uint32_t) {
+                rpiCount.fetch_add(1U, std::memory_order_relaxed);
+                pendingInvalidateFrame.store(corruptedFrameId, std::memory_order_release);
+                if (deps.videoEncoder) {
+                    deps.videoEncoder->invalidateReferenceFrame(corruptedFrameId);
+                }
+            });
+            mediaSenderInitialized = true;
+        }
+
+        // 5. Optional Audio Capture (ready for AUD-001)
+        if (deps.audioCapture) {
+            media::AudioCaptureConfig audCfg{};
+            audCfg.profile = cfg.audioProfile;
+            if (auto st = deps.audioCapture->initialize(audCfg); !st.has_value()) {
+                return st;
+            }
+        }
+
+        return {};
+    }
+
+    void startStreamingWorkers() {
+        forceIdrRequested.store(true, std::memory_order_release);
+        if (deps.videoEncoder) {
+            deps.videoEncoder->requestIdr();
+        }
+        streamingActive.store(true, std::memory_order_release);
+
+        // Optional audio streaming (AUD-001 hook)
+        if (deps.audioCapture && !audioRunning) {
+            auto st = deps.audioCapture->start([this](const core::AudioFrameView& audio) {
+                if (!streamingActive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (mediaSender.sendAudioFrame(audio).has_value()) {
+                    audioFramesSent.fetch_add(1U, std::memory_order_relaxed);
+                }
+            });
+            if (st.has_value()) {
+                audioRunning = true;
+            } else {
+                RP_LOG_WARN(core::LogCategory::Audio, "HostSession audio capture start failed: {}",
+                            st.error().message);
+            }
+        }
+
+        if (deps.videoCapture && deps.videoEncoder) {
+            encodeWorker.start("RP-HostEncode", core::ThreadRole::Encode,
+                               [this](std::stop_token st) { encodeLoop(std::move(st)); });
+            captureWorker.start("RP-HostCapture", core::ThreadRole::Capture,
+                                [this](std::stop_token st) { captureLoop(std::move(st)); });
+        }
+    }
+
+    void captureLoop(std::stop_token st) {
+        while (!st.stop_requested() && streamingActive.load(std::memory_order_acquire)) {
+            auto frameRes = deps.videoCapture->acquireFrame(10000U);
+            if (!frameRes.has_value()) {
+                RP_LOG_WARN(core::LogCategory::Capture, "Host capture error: {}",
+                            frameRes.error().message);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
+            if (!frameRes->has_value()) {
+                continue;
+            }
+
+            (void)captureMailbox.publish(**frameRes);
+            deps.videoCapture->releaseFrame();
+            framesCaptured.fetch_add(1U, std::memory_order_relaxed);
+            captureSignal.notifyOne();
+        }
+    }
+
+    void encodeLoop(std::stop_token st) {
+        while (!st.stop_requested() && streamingActive.load(std::memory_order_acquire)) {
+            const std::uint32_t epoch = captureSignal.currentEpoch();
+            if (!captureMailbox.tryAcquireLatest()) {
+                captureSignal.waitAfter(epoch, st);
+                continue;
+            }
+
+            core::GpuVideoFrame inputFrame = captureMailbox.readSlot();
+            core::GpuVideoFrame encodeFrame = inputFrame;
+            if (deps.colorProcessor) {
+                auto procRes = deps.colorProcessor->process(inputFrame);
+                if (!procRes.has_value()) {
+                    RP_LOG_WARN(core::LogCategory::Encode, "Host GPU CSC error: {}",
+                                procRes.error().message);
+                    continue;
+                }
+                encodeFrame = procRes->frame;
+            }
+
+            media::EncodeHints hints{};
+            hints.forceIdr = forceIdrRequested.exchange(false, std::memory_order_acq_rel);
+            const std::uint64_t inv =
+                pendingInvalidateFrame.exchange(0U, std::memory_order_acq_rel);
+            if (inv != 0U) {
+                hints.invalidateFrameIndex = inv;
+            }
+
+            auto encSt = deps.videoEncoder->encode(
+                encodeFrame, hints, [this](const core::EncodedVideoPacket& pkt) {
+                    if (!streamingActive.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    (void)mediaSender.sendVideoFrame(pkt);
+                    framesEncoded.fetch_add(1U, std::memory_order_relaxed);
+                });
+            if (!encSt.has_value()) {
+                RP_LOG_WARN(core::LogCategory::Encode, "Host video encode error: {}",
+                            encSt.error().message);
+            }
+        }
+    }
+
+    void runNegotiationWithGuestCaps(const protocol::GuestCapabilitiesResponse& guestCaps) {
+        protocol::HostCapabilitiesOffer offer{};
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            lastGuestCaps = guestCaps;
+            offer = media::buildHostCapabilitiesOffer(
+                config.sessionId, config.hostDeviceId, activeDisplay, encoderCaps,
+                deps.audioCapabilities, config.qualityPolicy, config.maxBandwidthKbps);
+        }
+
+        auto negRes = media::negotiateSessionFidelity(offer, guestCaps);
+        if (!negRes.has_value()) {
+            RP_LOG_WARN(core::LogCategory::Session, "HostSession negotiation refused: {}",
+                        negRes.error().message);
+            sendCommitRejection(negRes.error().message);
+            return;
+        }
+
+        if (auto cfgSt = configureMediaPipeline(*negRes); !cfgSt.has_value()) {
+            sendCommitRejection("Host failed to initialize negotiated media pipeline: " +
+                                cfgSt.error().message);
+            return;
+        }
+
+        const std::uint32_t nextEpoch = ++reconfigureEpoch;
+        pendingAckEpoch = nextEpoch;
+
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            negotiated = *negRes;
+            lastExplanation = negRes->explanation;
+        }
+
+        const auto commit = media::toNegotiatedConfigCommit(config.sessionId, nextEpoch, *negRes);
+        std::array<std::byte, 2048> buf{};
+        const std::size_t n = protocol::serializeNegotiatedConfigCommit(buf, commit);
+        if (n == 0U || !dataMux
+                            .send(protocol::DataChannelKind::Control,
+                                  std::span<const std::byte>(buf.data(), n))
+                            .has_value()) {
+            (void)stateMachine.transitionTo(protocol::SessionState::Terminated,
+                                            "Failed to transmit NegotiatedConfigCommit");
+            return;
+        }
+
+        NegotiatedCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(cbMutex);
+            cb = onNegotiatedCb;
+        }
+        if (cb) {
+            cb(*negRes);
+        }
+    }
+
+    void handleControlEvent(const ControlEvent& ev) {
+        switch (ev.kind) {
+        case EventKind::TransportReady: {
+            if (stateMachine.currentState() == protocol::SessionState::Handshaking) {
+                (void)stateMachine.transitionTo(protocol::SessionState::Negotiating,
+                                                "SRTP + 4 SCTP channels open");
+                if (auto st = sendHostCapabilitiesOffer(); !st.has_value()) {
+                    RP_LOG_ERROR(core::LogCategory::Session,
+                                 "Failed to send HostCapabilitiesOffer: {}", st.error().message);
+                    (void)stateMachine.transitionTo(protocol::SessionState::Terminated,
+                                                    st.error().message);
+                }
+            }
+            break;
+        }
+        case EventKind::ControlPayload: {
+            protocol::SessionCommandKind cmdKind{};
+            if (!protocol::peekSessionCommandKind(ev.bytes, cmdKind)) {
+                return;
+            }
+            switch (cmdKind) {
+            case protocol::SessionCommandKind::GuestCapabilitiesResponse: {
+                protocol::GuestCapabilitiesResponse guestCaps{};
+                if (!protocol::parseGuestCapabilitiesResponse(ev.bytes, guestCaps)) {
+                    return;
+                }
+                if (stateMachine.currentState() == protocol::SessionState::Streaming) {
+                    stopStreamingWorkers();
+                    (void)stateMachine.transitionTo(protocol::SessionState::Negotiating,
+                                                    "Guest updated capabilities");
+                }
+                if (stateMachine.currentState() == protocol::SessionState::Negotiating) {
+                    runNegotiationWithGuestCaps(guestCaps);
+                }
+                break;
+            }
+            case protocol::SessionCommandKind::NegotiatedConfigAck: {
+                protocol::NegotiatedConfigAck ack{};
+                if (!protocol::parseNegotiatedConfigAck(ev.bytes, ack)) {
+                    return;
+                }
+                if (ack.reconfigureEpoch != pendingAckEpoch) {
+                    return;
+                }
+                if (!ack.ready) {
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex);
+                        lastExplanation =
+                            "Guest failed to initialize negotiated pipeline: " + ack.errorDetail;
+                    }
+                    (void)stateMachine.transitionTo(protocol::SessionState::Terminated,
+                                                    ack.errorDetail);
+                    return;
+                }
+                if (stateMachine.currentState() == protocol::SessionState::Negotiating) {
+                    (void)stateMachine.transitionTo(protocol::SessionState::Streaming,
+                                                    "Guest ACK ready; starting zero-copy stream");
+                    startStreamingWorkers();
+                }
+                break;
+            }
+            case protocol::SessionCommandKind::ReconfigureRequest: {
+                protocol::ReconfigureRequest req{};
+                if (!protocol::parseReconfigureRequest(ev.bytes, req)) {
+                    return;
+                }
+                if (req.requestIdrOnly) {
+                    forceIdrRequested.store(true, std::memory_order_release);
+                    if (deps.videoEncoder) {
+                        deps.videoEncoder->requestIdr();
+                    }
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    config.qualityPolicy = req.requestedPolicy;
+                }
+                if (lastGuestCaps.has_value() &&
+                    stateMachine.currentState() == protocol::SessionState::Streaming) {
+                    stopStreamingWorkers();
+                    (void)stateMachine.transitionTo(protocol::SessionState::Negotiating,
+                                                    "Guest requested policy reconfigure");
+                    runNegotiationWithGuestCaps(*lastGuestCaps);
+                }
+                break;
+            }
+            case protocol::SessionCommandKind::KeyframeRequest:
+                forceIdrRequested.store(true, std::memory_order_release);
+                if (deps.videoEncoder) {
+                    deps.videoEncoder->requestIdr();
+                }
+                break;
+            default:
+                break;
+            }
+            break;
+        }
+        case EventKind::UserReconfigure: {
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                config.qualityPolicy = ev.newPolicy;
+                if (ev.newDisplay.has_value()) {
+                    activeDisplay = *ev.newDisplay;
+                }
+            }
+            if (lastGuestCaps.has_value() &&
+                stateMachine.currentState() == protocol::SessionState::Streaming) {
+                stopStreamingWorkers();
+                (void)stateMachine.transitionTo(protocol::SessionState::Negotiating,
+                                                "Host initiated mid-session reconfigure");
+                runNegotiationWithGuestCaps(*lastGuestCaps);
+            }
+            break;
+        }
+        case EventKind::DeadPeer: {
+            stopStreamingWorkers();
+            if (deps.inputInjector) {
+                deps.inputInjector->releaseAllRemoteInputs();
+            }
+            const auto cur = stateMachine.currentState();
+            if (cur == protocol::SessionState::Streaming ||
+                cur == protocol::SessionState::Negotiating ||
+                cur == protocol::SessionState::Handshaking) {
+                if (ev.deadReason == network::DeadPeerReason::HeartbeatTimeout ||
+                    ev.deadReason == network::DeadPeerReason::PeerConnectionLost) {
+                    (void)stateMachine.transitionTo(protocol::SessionState::Reconnecting,
+                                                    network::deadPeerReasonName(ev.deadReason));
+                } else {
+                    (void)stateMachine.transitionTo(protocol::SessionState::Terminated,
+                                                    network::deadPeerReasonName(ev.deadReason));
+                }
+            }
+            break;
+        }
+        }
+    }
+
+    void eventLoop(std::stop_token st) {
+        while (!st.stop_requested()) {
+            ControlEvent ev{};
+            {
+                std::unique_lock<std::mutex> lock(eventMutex);
+                eventCv.wait(lock, [&]() { return st.stop_requested() || !eventQueue.empty(); });
+                if (st.stop_requested()) {
+                    break;
+                }
+                ev = std::move(eventQueue.front());
+                eventQueue.pop_front();
+            }
+            handleControlEvent(ev);
+        }
+    }
+
+    network::LanSignalingAnswer handleIncomingOffer(const network::LanSignalingOffer& offer) {
+        network::LanSignalingAnswer ans{};
+        ans.hostDeviceId = config.hostDeviceId;
+        ans.hostDeviceName = config.hostDeviceName;
+
+        if (stopping.load(std::memory_order_acquire)) {
+            ans.accepted = false;
+            ans.rejectReason = "HostSession is stopping";
+            return ans;
+        }
+
+        // Transition DiscoveringOrSignaling -> Handshaking
+        if (auto st = stateMachine.transitionTo(protocol::SessionState::Handshaking,
+                                                "Incoming Guest LAN Offer");
+            !st.has_value()) {
+            ans.accepted = false;
+            ans.rejectReason = st.error().message;
+            return ans;
+        }
+
+        network::PeerConnectionConfig pcCfg{};
+        pcCfg.connectionPolicy = network::ConnectionPolicy::LanDirectOnly;
+        pcCfg.mtu = 1200U;
+        pcCfg.expectedRemoteFingerprint = offer.offerSdp.fingerprint;
+
+        auto pcRes = network::PeerConnection::create(pcCfg);
+        if (!pcRes.has_value()) {
+            ans.accepted = false;
+            ans.rejectReason = pcRes.error().message;
+            (void)stateMachine.transitionTo(protocol::SessionState::Terminated,
+                                            pcRes.error().message);
+            return ans;
+        }
+
+        auto pc = std::move(*pcRes);
+        channelsOpen.store(false, std::memory_order_release);
+        trackOpen.store(false, std::memory_order_release);
+        offerSentForSession.store(false, std::memory_order_release);
+
+        pc->onMediaTrack([this](std::shared_ptr<network::MediaTrack> track) {
+            track->onRtpPacket([this](std::span<const std::byte> feedbackPkt) {
+                if (mediaSenderInitialized) {
+                    mediaSender.onFeedbackPacket(feedbackPkt);
+                }
+            });
+            track->onOpen([this]() {
+                trackOpen.store(true, std::memory_order_release);
+                maybeSignalTransportReady();
+            });
+            videoTrack = std::move(track);
+            if (videoTrack->isOpen()) {
+                trackOpen.store(true, std::memory_order_release);
+                maybeSignalTransportReady();
+            }
+        });
+
+        network::DataChannelMuxConfig muxCfg{};
+        muxCfg.isInitiator = false;
+        muxCfg.heartbeat.enabled = true;
+        muxCfg.heartbeat.runBackgroundMonitor = config.enableHeartbeatMonitor;
+        muxCfg.heartbeat.deadTimeoutMs = config.heartbeatDeadTimeoutMs;
+
+        dataMux.onAllChannelsOpen([this]() {
+            channelsOpen.store(true, std::memory_order_release);
+            maybeSignalTransportReady();
+        });
+        dataMux.onControlMessage([this](std::span<const std::byte> payload) {
+            ControlEvent ev{};
+            ev.kind = EventKind::ControlPayload;
+            ev.bytes.assign(payload.begin(), payload.end());
+            enqueueEvent(std::move(ev));
+        });
+        dataMux.onDeadPeer([this](network::DeadPeerReason reason) {
+            // Immediate failsafe release on dead peer
+            if (deps.inputInjector) {
+                deps.inputInjector->releaseAllRemoteInputs();
+            }
+            ControlEvent ev{};
+            ev.kind = EventKind::DeadPeer;
+            ev.deadReason = reason;
+            enqueueEvent(std::move(ev));
+        });
+
+        if (auto st = dataMux.attachToPeerConnection(*pc, muxCfg); !st.has_value()) {
+            ans.accepted = false;
+            ans.rejectReason = st.error().message;
+            return ans;
+        }
+
+        auto gathered = network::createLanDirectAnswer(*pc, offer, 400U);
+        if (!gathered.has_value()) {
+            ans.accepted = false;
+            ans.rejectReason = gathered.error().message;
+            return ans;
+        }
+
+        peerConnection = std::move(pc);
+        ans.accepted = true;
+        ans.answerSdp = std::move(gathered->description);
+        ans.hostCandidates = std::move(gathered->hostCandidates);
+        return ans;
+    }
+
+    void teardownAll() noexcept {
+        stopping.store(true, std::memory_order_release);
+
+        // 1. Stop signaling & discovery first so no new incoming offers arrive
+        advertiser.stop();
+        signalingServer.stop();
+
+        // 2. Stop & join coordinator event thread
+        if (eventThread.joinable()) {
+            eventThread.request_stop();
+            eventCv.notify_all();
+            eventThread.join();
+        }
+        {
+            std::lock_guard<std::mutex> lock(eventMutex);
+            eventQueue.clear();
+        }
+
+        // 3. Stop & join capture/encode/audio workers
+        stopStreamingWorkers();
+
+        // 4. Notify peer disconnect & shut down network/transport handles
+        if (dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
+            (void)dataMux.sendDisconnectImmediate(0U);
+        }
+        if (videoTrack) {
+            videoTrack->onRtpPacket(nullptr);
+            videoTrack->close();
+            videoTrack.reset();
+        }
+        if (mediaSenderInitialized) {
+            mediaSender.shutdown();
+            mediaSenderInitialized = false;
+        }
+        dataMux.shutdown();
+        if (peerConnection) {
+            peerConnection->close();
+            peerConnection.reset();
+        }
+
+        // 5. Release remote input injector failsafe
+        if (deps.inputInjector) {
+            deps.inputInjector->releaseAllRemoteInputs();
+            deps.inputInjector.reset();
+        }
+
+        // 6. Shut down GPU/media pipeline in strict reverse order
+        if (deps.audioCapture) {
+            deps.audioCapture->stop();
+            deps.audioCapture.reset();
+        }
+        if (deps.videoEncoder) {
+            deps.videoEncoder->shutdown();
+            deps.videoEncoder.reset();
+            encoderInitialized = false;
+        }
+        if (deps.colorProcessor) {
+            deps.colorProcessor->shutdown();
+            deps.colorProcessor.reset();
+            cscInitialized = false;
+        }
+        if (deps.videoCapture) {
+            deps.videoCapture->shutdown();
+            deps.videoCapture.reset();
+            captureInitialized = false;
+        }
+        if (deps.gpuContext) {
+            deps.gpuContext->shutdown();
+            deps.gpuContext.reset();
+        }
+
+        const auto cur = stateMachine.currentState();
+        if (cur != protocol::SessionState::Idle && cur != protocol::SessionState::Terminated) {
+            (void)stateMachine.transitionTo(protocol::SessionState::Terminated,
+                                            "HostSession stopped");
+        }
+    }
+};
+
+HostSession::HostSession() : impl_(std::make_unique<Impl>()) {}
+
+HostSession::~HostSession() {
+    stop();
+}
+
+void HostSession::setStateChangedCallback(StateChangedCallback callback) {
+    impl_->stateMachine.setStateChangedCallback(std::move(callback));
+}
+
+void HostSession::setNegotiatedCallback(NegotiatedCallback callback) {
+    std::lock_guard<std::mutex> lock(impl_->cbMutex);
+    impl_->onNegotiatedCb = std::move(callback);
+}
+
+void HostSession::setNegotiationRejectedCallback(NegotiationRejectedCallback callback) {
+    std::lock_guard<std::mutex> lock(impl_->cbMutex);
+    impl_->onRejectedCb = std::move(callback);
+}
+
+core::Status HostSession::start(const HostSessionConfig& config, HostSessionDependencies deps) {
+    if (impl_->stateMachine.currentState() != protocol::SessionState::Idle) {
+        return core::makeError(core::ErrorCode::AlreadyInitialized,
+                               "HostSession is not in Idle state");
+    }
+
+    if (auto netSt = network::initializeNetworkRuntime(); !netSt.has_value()) {
+        return netSt;
+    }
+
+    impl_->stopping.store(false, std::memory_order_release);
+    impl_->config = config;
+    if (impl_->config.sessionId.isZero()) {
+        impl_->config.sessionId = generateDefaultSessionId();
+    }
+    impl_->deps = std::move(deps);
+
+    // Populate platform defaults when injectable mocks were not provided
+    if (!impl_->deps.displayOverride.has_value() && !impl_->deps.gpuContext) {
+        impl_->deps.gpuContext = media::createPlatformGpuContext();
+        if (impl_->deps.gpuContext) {
+            if (auto st = impl_->deps.gpuContext->initializeForMonitor(config.monitorIndex);
+                !st.has_value()) {
+                impl_->teardownAll();
+                return st;
+            }
+        }
+    }
+
+    if (impl_->deps.displayOverride.has_value()) {
+        impl_->activeDisplay = *impl_->deps.displayOverride;
+    } else if (impl_->deps.gpuContext && impl_->deps.gpuContext->isInitialized()) {
+        impl_->activeDisplay = impl_->deps.gpuContext->activeDisplay();
+    } else {
+        impl_->activeDisplay.width = 1920U;
+        impl_->activeDisplay.height = 1080U;
+        impl_->activeDisplay.colorSpace = core::ColorSpaceInfo::sdrBt709Full444();
+    }
+
+    if (impl_->deps.encoderCapabilitiesOverride.has_value()) {
+        impl_->encoderCaps = *impl_->deps.encoderCapabilitiesOverride;
+    } else if (impl_->deps.videoEncoder) {
+        impl_->encoderCaps = impl_->deps.videoEncoder->capabilities();
+    } else {
+        media::EncoderCapabilityRegistry reg;
+        auto probed = reg.probeAllAdapters();
+        if (probed.has_value()) {
+            if (const auto* best = reg.selectBestHardwareEncoder()) {
+                impl_->encoderCaps = best->capabilities;
+                if (!impl_->deps.videoEncoder) {
+                    impl_->deps.videoEncoder = media::createPlatformVideoEncoder(best->vendor);
+                }
+            }
+        }
+    }
+
+    if (!impl_->deps.videoCapture && impl_->deps.gpuContext &&
+        impl_->deps.gpuContext->isInitialized()) {
+        impl_->deps.videoCapture = media::createPlatformVideoCapture();
+    }
+    if (!impl_->deps.colorProcessor && impl_->deps.gpuContext &&
+        impl_->deps.gpuContext->isInitialized()) {
+        impl_->deps.colorProcessor = media::createPlatformGpuColorProcessor();
+    }
+
+    // Start serialized event coordinator thread
+    impl_->eventThread =
+        std::jthread([this](std::stop_token st) { impl_->eventLoop(std::move(st)); });
+
+    // Start TLS 1.3 Direct LAN Signaling Server
+    network::LanSignalingServerConfig srvCfg{};
+    srvCfg.hostDeviceId = impl_->config.hostDeviceId;
+    srvCfg.hostDeviceName = impl_->config.hostDeviceName;
+    srvCfg.bindAddress = impl_->config.bindAddress;
+    srvCfg.listenPort = impl_->config.signalingListenPort;
+    srvCfg.allowLoopback = impl_->config.allowLoopback;
+
+    if (auto st = impl_->signalingServer.start(srvCfg,
+                                               [this](const network::LanSignalingOffer& offer) {
+                                                   return impl_->handleIncomingOffer(offer);
+                                               });
+        !st.has_value()) {
+        impl_->teardownAll();
+        return st;
+    }
+
+    if (impl_->config.enableLanDiscovery) {
+        network::LanAdvertiserConfig advCfg{};
+        advCfg.deviceId = impl_->config.hostDeviceId;
+        advCfg.deviceName = impl_->config.hostDeviceName;
+        advCfg.signalingPort = impl_->signalingServer.listeningPort();
+        advCfg.capabilityFlags = buildLanCapabilityMask(impl_->encoderCaps, impl_->activeDisplay);
+        advCfg.tlsFingerprintSha256 = impl_->signalingServer.tlsFingerprintSha256();
+        advCfg.enableMdns = impl_->config.enableMdns;
+        advCfg.enableUdpBeacon = impl_->config.enableUdpBeacon;
+        advCfg.udpBeaconPort = impl_->config.udpBeaconPort;
+        advCfg.announceIntervalMs = 500U;
+        advCfg.enableMulticastLoopback = true;
+        if (auto st = impl_->advertiser.start(advCfg); !st.has_value()) {
+            impl_->teardownAll();
+            return st;
+        }
+    }
+
+    (void)impl_->stateMachine.transitionTo(protocol::SessionState::DiscoveringOrSignaling,
+                                           "Host advertising and listening on LAN TLS 1.3");
+    return {};
+}
+
+core::Status HostSession::reconfigure(const core::QualityPolicy& newPolicy,
+                                      std::optional<media::DisplayOutputInfo> newDisplay) {
+    if (impl_->stateMachine.currentState() != protocol::SessionState::Streaming) {
+        return core::makeError(core::ErrorCode::InvalidArgument,
+                               "HostSession::reconfigure requires Streaming state");
+    }
+    Impl::ControlEvent ev{};
+    ev.kind = Impl::EventKind::UserReconfigure;
+    ev.newPolicy = newPolicy;
+    ev.newDisplay = std::move(newDisplay);
+    impl_->enqueueEvent(std::move(ev));
+    return {};
+}
+
+void HostSession::requestKeyframe() noexcept {
+    if (!impl_) {
+        return;
+    }
+    impl_->forceIdrRequested.store(true, std::memory_order_release);
+    if (impl_->deps.videoEncoder) {
+        impl_->deps.videoEncoder->requestIdr();
+    }
+}
+
+void HostSession::stop() noexcept {
+    if (impl_) {
+        impl_->teardownAll();
+    }
+}
+
+protocol::SessionState HostSession::state() const noexcept {
+    return impl_ ? impl_->stateMachine.currentState() : protocol::SessionState::Terminated;
+}
+
+std::uint16_t HostSession::signalingPort() const noexcept {
+    return impl_ ? impl_->signalingServer.listeningPort() : 0U;
+}
+
+std::string HostSession::tlsFingerprintSha256() const {
+    return impl_ ? impl_->signalingServer.tlsFingerprintSha256() : std::string{};
+}
+
+std::optional<media::NegotiatedPipelineConfig> HostSession::negotiatedConfig() const {
+    if (!impl_) {
+        return std::nullopt;
+    }
+    std::lock_guard<std::mutex> lock(impl_->stateMutex);
+    return impl_->negotiated;
+}
+
+HostSessionStats HostSession::stats() const {
+    HostSessionStats s{};
+    if (!impl_) {
+        return s;
+    }
+    s.state = impl_->stateMachine.currentState();
+    s.reconfigureEpoch = impl_->reconfigureEpoch;
+    s.framesCaptured = impl_->framesCaptured.load(std::memory_order_relaxed);
+    s.framesEncoded = impl_->framesEncoded.load(std::memory_order_relaxed);
+    s.audioFramesSent = impl_->audioFramesSent.load(std::memory_order_relaxed);
+    s.mailboxDroppedFrames = impl_->captureMailbox.droppedFrameCount();
+    s.pliCount = impl_->pliCount.load(std::memory_order_relaxed);
+    s.rpiCount = impl_->rpiCount.load(std::memory_order_relaxed);
+    s.activeThreads = activeThreadCount();
+    s.activeResources = activeResourceCount();
+    {
+        std::lock_guard<std::mutex> lock(impl_->stateMutex);
+        s.lastExplanation = impl_->lastExplanation;
+    }
+    return s;
+}
+
+std::size_t HostSession::activeThreadCount() const noexcept {
+    if (!impl_) {
+        return 0U;
+    }
+    std::size_t n = 0U;
+    if (impl_->eventThread.joinable()) {
+        ++n;
+    }
+    if (impl_->captureWorker.isRunning()) {
+        ++n;
+    }
+    if (impl_->encodeWorker.isRunning()) {
+        ++n;
+    }
+    return n;
+}
+
+std::size_t HostSession::activeResourceCount() const noexcept {
+    if (!impl_) {
+        return 0U;
+    }
+    std::size_t n = 0U;
+    if (impl_->signalingServer.isRunning()) {
+        ++n;
+    }
+    if (impl_->advertiser.isRunning()) {
+        ++n;
+    }
+    if (impl_->peerConnection) {
+        ++n;
+    }
+    if (impl_->videoTrack) {
+        ++n;
+    }
+    if (impl_->mediaSenderInitialized) {
+        ++n;
+    }
+    if (impl_->deps.gpuContext) {
+        ++n;
+    }
+    if (impl_->deps.videoCapture) {
+        ++n;
+    }
+    if (impl_->deps.colorProcessor) {
+        ++n;
+    }
+    if (impl_->deps.videoEncoder) {
+        ++n;
+    }
+    if (impl_->deps.audioCapture) {
+        ++n;
+    }
+    if (impl_->deps.inputInjector) {
+        ++n;
+    }
+    return n;
+}
+
+} // namespace remoteplay::host

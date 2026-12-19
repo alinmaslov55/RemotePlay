@@ -119,4 +119,12 @@ std::size_t DefaultGuestEngine::activeResourceCount() const noexcept {
     return count;
 }
 
+protocol::SessionState DefaultGuestEngine::sessionState() const noexcept {
+    if (!running_) {
+        return protocol::SessionState::Idle;
+    }
+    return connected_ ? protocol::SessionState::Streaming
+                      : protocol::SessionState::DiscoveringOrSignaling;
+}
+
 } // namespace remoteplay::guest

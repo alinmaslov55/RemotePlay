@@ -1,0 +1,125 @@
+#pragma once
+
+#include "remoteplay/core/Error.hpp"
+#include "remoteplay/core/Ids.hpp"
+#include "remoteplay/core/MediaTypes.hpp"
+#include "remoteplay/input/IInputInjector.hpp"
+#include "remoteplay/media/GpuContext.hpp"
+#include "remoteplay/media/IAudioCapture.hpp"
+#include "remoteplay/media/IGpuColorProcessor.hpp"
+#include "remoteplay/media/IVideoCapture.hpp"
+#include "remoteplay/media/IVideoEncoder.hpp"
+#include "remoteplay/media/SessionFidelityNegotiator.hpp"
+#include "remoteplay/protocol/LanDiscoveryProtocol.hpp"
+#include "remoteplay/protocol/SessionControlProtocol.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace remoteplay::host {
+
+/// Injectable media & input components for HostSession.
+/// Any omitted component defaults to the platform-native Phase 1 Windows implementation.
+struct HostSessionDependencies {
+    std::unique_ptr<media::IGpuContext> gpuContext{};
+    std::unique_ptr<media::IVideoCapture> videoCapture{};
+    std::unique_ptr<media::IGpuColorProcessor> colorProcessor{};
+    std::unique_ptr<media::IVideoEncoder> videoEncoder{};
+    std::unique_ptr<media::IAudioCapture> audioCapture{};
+    std::unique_ptr<input::IInputInjector> inputInjector{};
+    std::optional<media::DisplayOutputInfo> displayOverride{};
+    std::optional<media::EncoderCapabilities> encoderCapabilitiesOverride{};
+    protocol::AudioCapabilityWire audioCapabilities{};
+};
+
+/// Configuration for a single Host streaming session lifecycle.
+struct HostSessionConfig {
+    core::DeviceId hostDeviceId{};
+    std::string hostDeviceName{"RemotePlay-Host"};
+    core::SessionId sessionId{};
+    core::QualityPolicy qualityPolicy{};
+    std::uint32_t monitorIndex{0U};
+    std::uint32_t maxBandwidthKbps{0U}; ///< 0 = unconstrained LAN
+    std::string bindAddress{"0.0.0.0"};
+    std::uint16_t signalingListenPort{0U}; ///< 0 = ephemeral port
+    bool enableLanDiscovery{true};
+    bool enableMdns{true};
+    bool enableUdpBeacon{true};
+    std::uint16_t udpBeaconPort{protocol::kDefaultLanBeaconPort};
+    bool allowLoopback{false};
+    bool enablePacketPacing{true};
+    bool enableHeartbeatMonitor{true};
+    std::uint32_t heartbeatDeadTimeoutMs{1500U};
+};
+
+struct HostSessionStats {
+    protocol::SessionState state{protocol::SessionState::Idle};
+    std::uint32_t reconfigureEpoch{0U};
+    std::uint64_t framesCaptured{0U};
+    std::uint64_t framesEncoded{0U};
+    std::uint64_t audioFramesSent{0U};
+    std::uint64_t mailboxDroppedFrames{0U};
+    std::uint64_t pliCount{0U};
+    std::uint64_t rpiCount{0U};
+    std::size_t activeThreads{0U};
+    std::size_t activeResources{0U};
+    std::string lastExplanation{};
+};
+
+/// Full Host-side dual-mode session orchestrator managing the 7-state machine,
+/// LAN discovery/TLS 1.3 handshake, control-channel capability negotiation,
+/// zero-copy Capture -> GPU CSC -> Encode -> SRTP/FEC streaming, mid-session reconfigure,
+/// dead-peer input failsafe, and deterministic reverse-order teardown.
+class HostSession final {
+public:
+    using StateChangedCallback = protocol::SessionStateMachine::StateChangedCallback;
+    using NegotiatedCallback = std::function<void(const media::NegotiatedPipelineConfig&)>;
+    using NegotiationRejectedCallback = std::function<void(std::string_view explanation)>;
+
+    HostSession();
+    ~HostSession();
+
+    HostSession(const HostSession&) = delete;
+    HostSession& operator=(const HostSession&) = delete;
+    HostSession(HostSession&&) = delete;
+    HostSession& operator=(HostSession&&) = delete;
+
+    void setStateChangedCallback(StateChangedCallback callback);
+    void setNegotiatedCallback(NegotiatedCallback callback);
+    void setNegotiationRejectedCallback(NegotiationRejectedCallback callback);
+
+    /// Starts Host LAN signaling & discovery (Idle -> DiscoveringOrSignaling).
+    [[nodiscard]] core::Status start(const HostSessionConfig& config,
+                                     HostSessionDependencies deps = {});
+
+    /// Dynamically re-negotiates and reconfigures active CSC/Encoder mid-session
+    /// (Streaming -> Negotiating -> Streaming) without dropping the PeerConnection.
+    [[nodiscard]] core::Status reconfigure(const core::QualityPolicy& newPolicy,
+                                           std::optional<media::DisplayOutputInfo> newDisplay = {});
+
+    /// Triggers an immediate IDR keyframe on the active video encoder.
+    void requestKeyframe() noexcept;
+
+    /// Gracefully notifies peer (if connected), stops all worker threads, releases GPU/network
+    /// resources in strict reverse dependency order, and transitions to Terminated.
+    void stop() noexcept;
+
+    [[nodiscard]] protocol::SessionState state() const noexcept;
+    [[nodiscard]] std::uint16_t signalingPort() const noexcept;
+    [[nodiscard]] std::string tlsFingerprintSha256() const;
+    [[nodiscard]] std::optional<media::NegotiatedPipelineConfig> negotiatedConfig() const;
+    [[nodiscard]] HostSessionStats stats() const;
+    [[nodiscard]] std::size_t activeThreadCount() const noexcept;
+    [[nodiscard]] std::size_t activeResourceCount() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace remoteplay::host

@@ -6,6 +6,7 @@
 #include "remoteplay/media/IAudioRenderer.hpp"
 #include "remoteplay/media/IVideoDecoder.hpp"
 #include "remoteplay/media/IVideoRenderer.hpp"
+#include "remoteplay/protocol/SessionControlProtocol.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -51,6 +52,13 @@ public:
     [[nodiscard]] virtual bool isRunning() const noexcept = 0;
     [[nodiscard]] virtual bool isConnected() const noexcept = 0;
     [[nodiscard]] virtual std::size_t activeResourceCount() const noexcept = 0;
+    [[nodiscard]] virtual protocol::SessionState sessionState() const noexcept {
+        if (!isRunning()) {
+            return protocol::SessionState::Idle;
+        }
+        return isConnected() ? protocol::SessionState::Streaming
+                             : protocol::SessionState::DiscoveringOrSignaling;
+    }
 
 protected:
     IGuestEngine() = default;
@@ -76,6 +84,7 @@ public:
     [[nodiscard]] bool isRunning() const noexcept override;
     [[nodiscard]] bool isConnected() const noexcept override;
     [[nodiscard]] std::size_t activeResourceCount() const noexcept override;
+    [[nodiscard]] protocol::SessionState sessionState() const noexcept override;
 
 private:
     bool running_{false};

@@ -121,4 +121,8 @@ std::uint16_t DefaultHostEngine::listeningPort() const noexcept {
     return listeningPort_;
 }
 
+protocol::SessionState DefaultHostEngine::sessionState() const noexcept {
+    return running_ ? protocol::SessionState::DiscoveringOrSignaling : protocol::SessionState::Idle;
+}
+
 } // namespace remoteplay::host

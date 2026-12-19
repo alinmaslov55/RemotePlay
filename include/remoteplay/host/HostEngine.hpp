@@ -8,6 +8,7 @@
 #include "remoteplay/media/IAudioCapture.hpp"
 #include "remoteplay/media/IVideoCapture.hpp"
 #include "remoteplay/media/IVideoEncoder.hpp"
+#include "remoteplay/protocol/SessionControlProtocol.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -43,6 +44,10 @@ public:
     [[nodiscard]] virtual std::size_t activeResourceCount() const noexcept = 0;
     [[nodiscard]] virtual std::string_view activePairingCode() const noexcept = 0;
     [[nodiscard]] virtual std::uint16_t listeningPort() const noexcept = 0;
+    [[nodiscard]] virtual protocol::SessionState sessionState() const noexcept {
+        return isRunning() ? protocol::SessionState::DiscoveringOrSignaling
+                           : protocol::SessionState::Idle;
+    }
 
 protected:
     IHostEngine() = default;
@@ -68,6 +73,7 @@ public:
     [[nodiscard]] std::size_t activeResourceCount() const noexcept override;
     [[nodiscard]] std::string_view activePairingCode() const noexcept override;
     [[nodiscard]] std::uint16_t listeningPort() const noexcept override;
+    [[nodiscard]] protocol::SessionState sessionState() const noexcept override;
 
 private:
     bool running_{false};

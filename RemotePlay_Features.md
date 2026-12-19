@@ -2,7 +2,7 @@
 
 > **Baseline Architecture Reference:** [RemotePlay_Project_Architecture.md](RemotePlay_Project_Architecture.md)  
 > **Document Type:** Engineering Requirements Analysis & Feature Backlog  
-> **Project Status:** Active (`16 / 54` features implemented — Phase 0 complete; Phase 1 `CAP-001`, `CAP-003`, `ENC-001`, `ENC-002`, `DEC-001`, `DEC-002`, `DEC-003`, `NET-001`, `NET-002`, `NET-003`, `NET-004` complete)  
+> **Project Status:** Active (`17 / 54` features implemented — Phase 0 complete; Phase 1 `CAP-001`, `CAP-003`, `ENC-001`, `ENC-002`, `DEC-001`, `DEC-002`, `DEC-003`, `NET-001`, `NET-002`, `NET-003`, `NET-004`, `SES-001` complete)  
 > **Primary Platform:** Windows-first (C++20/23, SDL3 + Dear ImGui, Direct3D 11/12, FFmpeg + Direct NVENC), cross-platform-ready interfaces for Linux & macOS
 
 ---
@@ -223,7 +223,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `SEC-003` | Explicit Host Session Approval, Mutual Auth & Session Expiration | Dual-Mode | Phase 6 | P0 | `SEC-001`, `SEC-002`, `NET-003` | `Not Started` |
 | `SEC-004` | Host-Enforced Fine-Grained Runtime Permission Engine | Host | Phase 2 | P0 | `FND-002`, `NET-003` | `Not Started` |
 | `SEC-005` | Global Hotkey Emergency Input Kill Switch & Instant Termination | Host | Phase 2 | P0 | `SEC-004`, `FND-003` | `Not Started` |
-| `SES-001` | Dual-Mode Session State Machine & Hardware Codec/Fidelity Negotiation | Dual-Mode | Phase 1 | P0 | `FND-003`, `CAP-001`, `ENC-001`, `DEC-001`, `NET-002`, `NET-003`, `NET-004` | `Not Started` |
+| `SES-001` | Dual-Mode Session State Machine & Hardware Codec/Fidelity Negotiation | Dual-Mode | Phase 1 | P0 | `FND-003`, `CAP-001`, `ENC-001`, `DEC-001`, `NET-002`, `NET-003`, `NET-004` | `Done` |
 | `SES-002` | Local Cooperative Gaming Mode (Host P1 + Guest P2 Virtual Slot Routing) | Host | Phase 4 | P0 | `SES-001`, `INP-004`, `INP-005`, `INP-006`, `SEC-004` | `Not Started` |
 | `SES-003` | Multi-Guest Session Architecture (Up to 4 Players) & Single-Encode Fan-Out | Host | Phase 7 | P1 | `SES-002`, `ENC-005`, `SEC-003` | `Not Started` |
 | `SES-004` | Host Virtual Display & Auto-Resolution/Refresh Matching | Host | Phase 7 | P2 | `CAP-002`, `SES-001` | `Not Started` |
@@ -869,7 +869,7 @@ flowchart TD
 ### Domain `SES` — Dual-Mode Session Orchestration, Co-Op & Multi-Guest
 
 #### `SES-001` — Dual-Mode Session State Machine & Hardware Codec / Fidelity Negotiation
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Dual-Mode` | **Phase:** `Phase 1` | **Priority:** `P0`
 - **Dependencies:** `FND-003`, `CAP-001`, `ENC-001`, `DEC-001`, `NET-002`, `NET-003`, `NET-004`
 - **What Needs to Be Done:**
