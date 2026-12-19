@@ -5,5 +5,6 @@ target_link_libraries(
     PRIVATE
         RemotePlay::UI
         RemotePlay::Session
+        RemotePlay::Security
         RemotePlay::Core
 )

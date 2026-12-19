@@ -3,6 +3,10 @@
 #include "remoteplay/core/Logging.hpp"
 #include "remoteplay/core/SingleInstance.hpp"
 #include "remoteplay/core/Version.hpp"
+#include "remoteplay/security/DeviceIdentity.hpp"
+#include "remoteplay/security/PairingCode.hpp"
+#include "remoteplay/security/SecureKeystore.hpp"
+#include "remoteplay/security/TrustedDeviceStore.hpp"
 #include "remoteplay/session/ApplicationController.hpp"
 #include "remoteplay/ui/UiStub.hpp"
 
@@ -113,9 +117,30 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    // Load or create persistent DPAPI-backed cryptographic DeviceIdentity (SEC-001) &
+    // TrustedDeviceStore
+    auto keystore = security::createPlatformKeystore(profileDir / "keys");
+    security::DevicePublicIdentity localPublicId{};
+    auto pairingCodeMgr = std::make_shared<security::PairingCodeManager>();
+    auto trustedStore = std::make_shared<security::TrustedDeviceStore>();
+    if (keystore) {
+        auto idRes = security::DeviceIdentity::loadOrCreate(*keystore);
+        if (idRes.has_value()) {
+            localPublicId = idRes->publicIdentity();
+        } else {
+            RP_LOG_WARN(core::LogCategory::Security, "Failed to load persistent DeviceIdentity: {}",
+                        idRes.error().message);
+        }
+        if (auto st = trustedStore->load(*keystore); !st.has_value()) {
+            RP_LOG_WARN(core::LogCategory::Security, "Failed to load TrustedDeviceStore: {}",
+                        st.error().message);
+        }
+    }
+
     session::ApplicationRuntimeConfig runtimeCfg{};
     runtimeCfg.appConfig = std::move(*loadedCfg);
     runtimeCfg.cliOptions = options;
+    runtimeCfg.localDeviceId = localPublicId.deviceId;
     session::ApplicationController controller(std::move(runtimeCfg));
 
     auto ipcStartStatus =
@@ -155,7 +180,12 @@ int main(int argc, char* argv[]) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
     } else {
-        exitCode = ui::runUnifiedApp(controller, options);
+        ui::UnifiedAppContext uiCtx{};
+        uiCtx.configPath = configPath;
+        uiCtx.localPublicIdentity = std::move(localPublicId);
+        uiCtx.pairingCodeManager = pairingCodeMgr;
+        uiCtx.trustedDeviceStore = trustedStore;
+        exitCode = ui::runUnifiedApp(controller, options, uiCtx);
     }
 
     controller.shutdown();

@@ -272,9 +272,15 @@ target_link_libraries(
 )
 
 # 10. rp_ui (depends on: rp_core, rp_session)
-set(RP_UI_SOURCES ui/UiStub.cpp)
+set(
+    RP_UI_SOURCES
+    ui/UiStateBridge.cpp
+    ui/UiStub.cpp
+    ui/UiTheme.cpp
+    ui/UnifiedAppShell.cpp
+)
 if(WIN32)
-    list(APPEND RP_UI_SOURCES ui/SdlDxgiOverlayHost.cpp)
+    list(APPEND RP_UI_SOURCES ui/SdlDxgiOverlayHost.cpp ui/WindowsSystemTray.cpp)
 endif()
 add_library(rp_ui STATIC ${RP_UI_SOURCES})
 add_library(RemotePlay::UI ALIAS rp_ui)
@@ -290,5 +296,5 @@ target_link_libraries(
 )
 
 if(WIN32)
-    target_link_libraries(rp_ui PRIVATE d3d11 dxgi)
+    target_link_libraries(rp_ui PRIVATE d3d11 dxgi shell32 user32 psapi)
 endif()

@@ -610,59 +610,59 @@ struct HostSession::Impl {
             break;
         }
         case EventKind::GuestRevoked: {
-                bool matchesActive = false;
-                {
-                    std::lock_guard<std::mutex> lock(stateMutex);
-                    matchesActive =
-                        activeGuestDeviceId.has_value() && (*activeGuestDeviceId == ev.revokedDeviceId);
-                }
-                if (!matchesActive) {
-                    break;
-                }
-
-                // Immediately halt streaming, release remote inputs, notify Guest, and drop
-                // PeerConnection
-                stopStreamingWorkers();
-                if (deps.inputInjector) {
-                    deps.inputInjector->releaseAllRemoteInputs();
-                }
-                if (dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
-                    (void)dataMux.sendDisconnectImmediate(
-                        static_cast<std::uint16_t>(core::ErrorCode::PermissionDenied));
-                }
-                if (videoTrack) {
-                    videoTrack->onRtpPacket(nullptr);
-                    videoTrack->close();
-                    videoTrack.reset();
-                }
-                if (mediaSenderInitialized) {
-                    mediaSender.shutdown();
-                    mediaSenderInitialized = false;
-                }
-                dataMux.shutdown();
-                if (peerConnection) {
-                    peerConnection->close();
-                    peerConnection.reset();
-                }
-                {
-                    std::lock_guard<std::mutex> lock(stateMutex);
-                    activeGuestDeviceId.reset();
-                    lastGuestCaps.reset();
-                    lastExplanation = "Trusted Guest device was revoked; active session terminated";
-                }
-
-                // Return Host to DiscoveringOrSignaling so Host remains ready for re-pairing
-                const auto cur = stateMachine.currentState();
-                if (cur == protocol::SessionState::Streaming ||
-                    cur == protocol::SessionState::Negotiating ||
-                    cur == protocol::SessionState::Handshaking) {
-                    (void)stateMachine.transitionTo(protocol::SessionState::Reconnecting,
-                                                    "Trusted Guest revoked");
-                    (void)stateMachine.transitionTo(protocol::SessionState::DiscoveringOrSignaling,
-                                                    "Ready for pairing or trusted reconnect");
-                }
+            bool matchesActive = false;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                matchesActive =
+                    activeGuestDeviceId.has_value() && (*activeGuestDeviceId == ev.revokedDeviceId);
+            }
+            if (!matchesActive) {
                 break;
             }
+
+            // Immediately halt streaming, release remote inputs, notify Guest, and drop
+            // PeerConnection
+            stopStreamingWorkers();
+            if (deps.inputInjector) {
+                deps.inputInjector->releaseAllRemoteInputs();
+            }
+            if (dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
+                (void)dataMux.sendDisconnectImmediate(
+                    static_cast<std::uint16_t>(core::ErrorCode::PermissionDenied));
+            }
+            if (videoTrack) {
+                videoTrack->onRtpPacket(nullptr);
+                videoTrack->close();
+                videoTrack.reset();
+            }
+            if (mediaSenderInitialized) {
+                mediaSender.shutdown();
+                mediaSenderInitialized = false;
+            }
+            dataMux.shutdown();
+            if (peerConnection) {
+                peerConnection->close();
+                peerConnection.reset();
+            }
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                activeGuestDeviceId.reset();
+                lastGuestCaps.reset();
+                lastExplanation = "Trusted Guest device was revoked; active session terminated";
+            }
+
+            // Return Host to DiscoveringOrSignaling so Host remains ready for re-pairing
+            const auto cur = stateMachine.currentState();
+            if (cur == protocol::SessionState::Streaming ||
+                cur == protocol::SessionState::Negotiating ||
+                cur == protocol::SessionState::Handshaking) {
+                (void)stateMachine.transitionTo(protocol::SessionState::Reconnecting,
+                                                "Trusted Guest revoked");
+                (void)stateMachine.transitionTo(protocol::SessionState::DiscoveringOrSignaling,
+                                                "Ready for pairing or trusted reconnect");
+            }
+            break;
+        }
         }
     }
 

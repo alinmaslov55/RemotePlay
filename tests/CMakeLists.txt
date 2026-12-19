@@ -32,6 +32,7 @@ if(WIN32)
         gpu_csc_test.cpp
         hw_decoder_test.cpp
         nvenc_encoder_test.cpp
+        ui_shell_test.cpp
     )
 endif()
 
