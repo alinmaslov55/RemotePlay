@@ -194,6 +194,58 @@ public:
         return initializeOnAdapterInternal(adapterIndex, info);
     }
 
+    core::Status initializeBestDecodeAdapter(std::uint32_t displayMonitorIndex) override {
+        ensurePerMonitorDpiAwareness();
+        shutdown();
+
+        DisplayOutputInfo displayInfo{};
+        displayInfo.width = 1920U;
+        displayInfo.height = 1080U;
+        displayInfo.colorSpace = core::ColorSpaceInfo::sdrBt709Full444();
+
+        auto displaysRes = enumerateDisplays();
+        if (displaysRes.has_value() && !displaysRes->empty()) {
+            const std::size_t idx =
+                (displayMonitorIndex < displaysRes->size()) ? displayMonitorIndex : 0U;
+            displayInfo = (*displaysRes)[idx];
+        }
+
+        // On hybrid Optimus laptops (iGPU driving monitor 0 + discrete NVIDIA RTX GPU), bind
+        // Guest decode/render to the discrete NVIDIA adapter so NVDEC 4:4:4 & Bit-Exact Lossless
+        // hardware decode work automatically while preserving the real monitor's resolution/HDR10.
+        ComPtr<IDXGIFactory1> factory;
+        if (SUCCEEDED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory) {
+            for (UINT adapterIdx = 0U;; ++adapterIdx) {
+                ComPtr<IDXGIAdapter1> adapter;
+                if (factory->EnumAdapters1(adapterIdx, &adapter) == DXGI_ERROR_NOT_FOUND) {
+                    break;
+                }
+                if (!adapter) {
+                    continue;
+                }
+                DXGI_ADAPTER_DESC1 desc{};
+                if (FAILED(adapter->GetDesc1(&desc))) {
+                    continue;
+                }
+                if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0U) {
+                    continue;
+                }
+                if (desc.VendorId == 0x10DEU) {
+                    DisplayOutputInfo target = displayInfo;
+                    target.adapterIndex = adapterIdx;
+                    target.adapterName = wideToUtf8(desc.Description);
+                    target.adapterVendorId = desc.VendorId;
+                    if (auto st = initializeOnAdapterInternal(adapterIdx, target); st.has_value()) {
+                        return {};
+                    }
+                    break;
+                }
+            }
+        }
+
+        return initializeForMonitor(displayMonitorIndex);
+    }
+
     core::NativeGpuDeviceHandle nativeDevice() const noexcept override {
         if (!initialized_) {
             return {};

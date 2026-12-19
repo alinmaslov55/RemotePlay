@@ -94,6 +94,7 @@ struct HostSession::Impl {
     std::uint32_t reconfigureEpoch{0U};
     std::uint32_t pendingAckEpoch{0U};
     std::optional<core::DeviceId> activeGuestDeviceId{};
+    std::string activeGuestName{};
     std::uint64_t revocationListenerId{0U};
 
     // Callbacks (guarded by cbMutex)
@@ -108,6 +109,7 @@ struct HostSession::Impl {
     network::LanDirectSignalingServer signalingServer{};
     network::LanHostAdvertiser advertiser{};
     std::unique_ptr<network::PeerConnection> peerConnection{};
+    mutable std::mutex videoTrackMutex{};
     std::shared_ptr<network::MediaTrack> videoTrack{};
     network::DataChannelMultiplexer dataMux{};
     network::MediaTransportSender mediaSender{};
@@ -287,8 +289,13 @@ struct HostSession::Impl {
 
             auto st = mediaSender.initialize(
                 txCfg, [this](std::span<const std::byte> rtpPkt, network::TrafficClass) {
-                    if (videoTrack && videoTrack->isOpen()) {
-                        (void)videoTrack->sendRtpPacket(rtpPkt);
+                    std::shared_ptr<network::MediaTrack> trackCopy;
+                    {
+                        std::lock_guard<std::mutex> lock(videoTrackMutex);
+                        trackCopy = videoTrack;
+                    }
+                    if (trackCopy && trackCopy->isOpen()) {
+                        (void)trackCopy->sendRtpPacket(rtpPkt);
                     }
                 });
             if (!st.has_value()) {
@@ -475,6 +482,65 @@ struct HostSession::Impl {
         }
     }
 
+    void resetActiveGuestSessionToListening(std::string_view reason, bool sendDisconnectToGuest,
+                                            std::uint16_t disconnectCode = 0U) noexcept {
+        stopStreamingWorkers();
+        if (deps.inputInjector) {
+            deps.inputInjector->releaseAllRemoteInputs();
+        }
+        if (sendDisconnectToGuest && dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
+            (void)dataMux.sendDisconnectImmediate(disconnectCode);
+        }
+        // Shut down mediaSender (joining PacketPacer thread) strictly BEFORE resetting
+        // videoTrack so the pacer TX callback can never race with track teardown.
+        if (mediaSenderInitialized) {
+            mediaSender.shutdown();
+            mediaSenderInitialized = false;
+        }
+        {
+            std::shared_ptr<network::MediaTrack> trackToClose;
+            {
+                std::lock_guard<std::mutex> lock(videoTrackMutex);
+                trackToClose = std::move(videoTrack);
+            }
+            if (trackToClose) {
+                trackToClose->onRtpPacket(nullptr);
+                trackToClose->close();
+            }
+        }
+        dataMux.shutdown();
+        if (peerConnection) {
+            peerConnection->close();
+            peerConnection.reset();
+        }
+        channelsOpen.store(false, std::memory_order_release);
+        trackOpen.store(false, std::memory_order_release);
+        offerSentForSession.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            activeGuestDeviceId.reset();
+            activeGuestName.clear();
+            lastGuestCaps.reset();
+            negotiated.reset();
+            lastExplanation = std::string(reason);
+        }
+
+        const auto cur = stateMachine.currentState();
+        if (cur == protocol::SessionState::Streaming ||
+            cur == protocol::SessionState::Negotiating ||
+            cur == protocol::SessionState::Handshaking) {
+            (void)stateMachine.transitionTo(protocol::SessionState::Reconnecting, reason);
+            if (!stopping.load(std::memory_order_acquire) && signalingServer.isRunning()) {
+                (void)stateMachine.transitionTo(protocol::SessionState::DiscoveringOrSignaling,
+                                                "Ready for next Guest connection");
+            }
+        } else if (cur == protocol::SessionState::Reconnecting &&
+                   !stopping.load(std::memory_order_acquire) && signalingServer.isRunning()) {
+            (void)stateMachine.transitionTo(protocol::SessionState::DiscoveringOrSignaling,
+                                            "Ready for next Guest connection");
+        }
+    }
+
     void handleControlEvent(const ControlEvent& ev) {
         switch (ev.kind) {
         case EventKind::TransportReady: {
@@ -590,23 +656,7 @@ struct HostSession::Impl {
             break;
         }
         case EventKind::DeadPeer: {
-            stopStreamingWorkers();
-            if (deps.inputInjector) {
-                deps.inputInjector->releaseAllRemoteInputs();
-            }
-            const auto cur = stateMachine.currentState();
-            if (cur == protocol::SessionState::Streaming ||
-                cur == protocol::SessionState::Negotiating ||
-                cur == protocol::SessionState::Handshaking) {
-                if (ev.deadReason == network::DeadPeerReason::HeartbeatTimeout ||
-                    ev.deadReason == network::DeadPeerReason::PeerConnectionLost) {
-                    (void)stateMachine.transitionTo(protocol::SessionState::Reconnecting,
-                                                    network::deadPeerReasonName(ev.deadReason));
-                } else {
-                    (void)stateMachine.transitionTo(protocol::SessionState::Terminated,
-                                                    network::deadPeerReasonName(ev.deadReason));
-                }
-            }
+            resetActiveGuestSessionToListening(network::deadPeerReasonName(ev.deadReason), false);
             break;
         }
         case EventKind::GuestRevoked: {
@@ -620,47 +670,11 @@ struct HostSession::Impl {
                 break;
             }
 
-            // Immediately halt streaming, release remote inputs, notify Guest, and drop
-            // PeerConnection
-            stopStreamingWorkers();
-            if (deps.inputInjector) {
-                deps.inputInjector->releaseAllRemoteInputs();
-            }
-            if (dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
-                (void)dataMux.sendDisconnectImmediate(
-                    static_cast<std::uint16_t>(core::ErrorCode::PermissionDenied));
-            }
-            if (videoTrack) {
-                videoTrack->onRtpPacket(nullptr);
-                videoTrack->close();
-                videoTrack.reset();
-            }
-            if (mediaSenderInitialized) {
-                mediaSender.shutdown();
-                mediaSenderInitialized = false;
-            }
-            dataMux.shutdown();
-            if (peerConnection) {
-                peerConnection->close();
-                peerConnection.reset();
-            }
-            {
-                std::lock_guard<std::mutex> lock(stateMutex);
-                activeGuestDeviceId.reset();
-                lastGuestCaps.reset();
-                lastExplanation = "Trusted Guest device was revoked; active session terminated";
-            }
-
-            // Return Host to DiscoveringOrSignaling so Host remains ready for re-pairing
-            const auto cur = stateMachine.currentState();
-            if (cur == protocol::SessionState::Streaming ||
-                cur == protocol::SessionState::Negotiating ||
-                cur == protocol::SessionState::Handshaking) {
-                (void)stateMachine.transitionTo(protocol::SessionState::Reconnecting,
-                                                "Trusted Guest revoked");
-                (void)stateMachine.transitionTo(protocol::SessionState::DiscoveringOrSignaling,
-                                                "Ready for pairing or trusted reconnect");
-            }
+            // Immediately halt streaming, release remote inputs, notify Guest, drop PeerConnection,
+            // and return Host to DiscoveringOrSignaling so Host stays ready for re-pairing.
+            resetActiveGuestSessionToListening(
+                "Trusted Guest device was revoked; active session terminated", true,
+                static_cast<std::uint16_t>(core::ErrorCode::PermissionDenied));
             break;
         }
         }
@@ -790,8 +804,12 @@ struct HostSession::Impl {
                 trackOpen.store(true, std::memory_order_release);
                 maybeSignalTransportReady();
             });
-            videoTrack = std::move(track);
-            if (videoTrack->isOpen()) {
+            const bool alreadyOpen = track->isOpen();
+            {
+                std::lock_guard<std::mutex> lock(videoTrackMutex);
+                videoTrack = std::move(track);
+            }
+            if (alreadyOpen) {
                 trackOpen.store(true, std::memory_order_release);
                 maybeSignalTransportReady();
             }
@@ -841,6 +859,7 @@ struct HostSession::Impl {
         {
             std::lock_guard<std::mutex> lock(stateMutex);
             activeGuestDeviceId = offer.guestDeviceId;
+            activeGuestName = offer.guestDeviceName;
         }
         ans.accepted = true;
         ans.answerSdp = std::move(gathered->description);
@@ -878,14 +897,22 @@ struct HostSession::Impl {
         if (dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
             (void)dataMux.sendDisconnectImmediate(0U);
         }
-        if (videoTrack) {
-            videoTrack->onRtpPacket(nullptr);
-            videoTrack->close();
-            videoTrack.reset();
-        }
+        // Always stop mediaSender (and its PacketPacer thread) strictly BEFORE resetting
+        // videoTrack to guarantee zero TX callback UAF / data races on teardown.
         if (mediaSenderInitialized) {
             mediaSender.shutdown();
             mediaSenderInitialized = false;
+        }
+        {
+            std::shared_ptr<network::MediaTrack> trackToClose;
+            {
+                std::lock_guard<std::mutex> lock(videoTrackMutex);
+                trackToClose = std::move(videoTrack);
+            }
+            if (trackToClose) {
+                trackToClose->onRtpPacket(nullptr);
+                trackToClose->close();
+            }
         }
         dataMux.shutdown();
         if (peerConnection) {
@@ -1152,7 +1179,20 @@ HostSessionStats HostSession::stats() const {
     s.activeResources = activeResourceCount();
     {
         std::lock_guard<std::mutex> lock(impl_->stateMutex);
+        s.activeGuestName = impl_->activeGuestName;
         s.lastExplanation = impl_->lastExplanation;
+        if (impl_->negotiated.has_value()) {
+            const auto& vp = impl_->negotiated->videoProfile;
+            const char* codecStr = (vp.codec == core::VideoCodec::Av1)
+                                       ? "AV1"
+                                       : ((vp.codec == core::VideoCodec::Hevc) ? "HEVC" : "H.264");
+            const char* chromaStr =
+                (vp.colorSpace.chroma == core::ChromaSubsampling::Yuv444) ? "4:4:4" : "4:2:0";
+            s.activeCodecSummary = std::string(codecStr) + " " + std::to_string(vp.width) + "x" +
+                                   std::to_string(vp.height) + " " +
+                                   std::to_string(static_cast<unsigned>(vp.colorSpace.bitDepth)) +
+                                   "-bit " + chromaStr;
+        }
     }
     return s;
 }
@@ -1188,8 +1228,11 @@ std::size_t HostSession::activeResourceCount() const noexcept {
     if (impl_->peerConnection) {
         ++n;
     }
-    if (impl_->videoTrack) {
-        ++n;
+    {
+        std::lock_guard<std::mutex> lock(impl_->videoTrackMutex);
+        if (impl_->videoTrack) {
+            ++n;
+        }
     }
     if (impl_->mediaSenderInitialized) {
         ++n;

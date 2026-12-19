@@ -355,7 +355,7 @@ core::Status GuestStreamViewport::initialize(const GuestViewportConfig& config,
                                "Failed to create platform IGpuContext for GuestStreamViewport");
     }
     if (!impl_->gpuContext->isInitialized()) {
-        if (auto st = impl_->gpuContext->initializeForMonitor(0U); !st.has_value()) {
+        if (auto st = impl_->gpuContext->initializeBestDecodeAdapter(0U); !st.has_value()) {
             shutdown();
             return st;
         }
@@ -596,6 +596,93 @@ core::Status GuestStreamViewport::presentFrame(const core::GpuVideoFrame& frame)
     return impl_->renderer->present(frame, hints);
 }
 
+bool GuestStreamViewport::handleSdlEvent(const void* sdlEventPtr) {
+    if (!impl_->initialized || impl_->windowClosed) {
+        return false;
+    }
+    if (sdlEventPtr == nullptr) {
+        return true;
+    }
+
+    const auto& ev = *static_cast<const SDL_Event*>(sdlEventPtr);
+    const SDL_WindowID ownId = (impl_->window != nullptr) ? SDL_GetWindowID(impl_->window) : 0U;
+
+    auto extractWinId = [](const SDL_Event& e) noexcept -> SDL_WindowID {
+        if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST) {
+            return e.window.windowID;
+        }
+        switch (e.type) {
+        case SDL_EVENT_KEY_DOWN:
+        case SDL_EVENT_KEY_UP:
+            return e.key.windowID;
+        case SDL_EVENT_TEXT_INPUT:
+        case SDL_EVENT_TEXT_EDITING:
+            return e.text.windowID;
+        case SDL_EVENT_MOUSE_MOTION:
+            return e.motion.windowID;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            return e.button.windowID;
+        case SDL_EVENT_MOUSE_WHEEL:
+            return e.wheel.windowID;
+        default:
+            return 0U;
+        }
+    };
+
+    const SDL_WindowID evWinId = extractWinId(ev);
+    if (ownId != 0U && evWinId != 0U && evWinId != ownId) {
+        return true;
+    }
+
+    (void)impl_->overlay.processEvent(&ev);
+
+    switch (ev.type) {
+    case SDL_EVENT_QUIT:
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+        impl_->windowClosed = true;
+        impl_->applyCursorLockState(false);
+        impl_->emitAction(ViewportAction::WindowClosed);
+        return false;
+
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: {
+        const auto w = static_cast<std::uint32_t>(std::max(1, ev.window.data1));
+        const auto h = static_cast<std::uint32_t>(std::max(1, ev.window.data2));
+        (void)impl_->renderer->resize(w, h);
+        break;
+    }
+
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+    case SDL_EVENT_WINDOW_MINIMIZED:
+        handleFocusChanged(false);
+        break;
+
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        handleFocusChanged(true);
+        break;
+
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        if (impl_->config.autoLockCursorOnFocus && !impl_->cursorLocked && impl_->connected &&
+            impl_->viewScreenGranted) {
+            setCursorLocked(true);
+        }
+        break;
+
+    case SDL_EVENT_KEY_DOWN: {
+        const char* name = SDL_GetKeyName(ev.key.key);
+        if (name != nullptr && name[0] != '\0') {
+            (void)processKeyChord(modifiersFromSdl(ev.key.mod), name);
+        }
+        break;
+    }
+
+    default:
+        break;
+    }
+
+    return !impl_->windowClosed;
+}
+
 bool GuestStreamViewport::pumpEvents() {
     if (!impl_->initialized || impl_->windowClosed) {
         return false;
@@ -603,49 +690,8 @@ bool GuestStreamViewport::pumpEvents() {
 
     SDL_Event ev{};
     while (SDL_PollEvent(&ev)) {
-        (void)impl_->overlay.processEvent(&ev);
-
-        switch (ev.type) {
-        case SDL_EVENT_QUIT:
-        case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-            impl_->windowClosed = true;
-            impl_->applyCursorLockState(false);
-            impl_->emitAction(ViewportAction::WindowClosed);
+        if (!handleSdlEvent(&ev)) {
             return false;
-
-        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: {
-            const auto w = static_cast<std::uint32_t>(std::max(1, ev.window.data1));
-            const auto h = static_cast<std::uint32_t>(std::max(1, ev.window.data2));
-            (void)impl_->renderer->resize(w, h);
-            break;
-        }
-
-        case SDL_EVENT_WINDOW_FOCUS_LOST:
-        case SDL_EVENT_WINDOW_MINIMIZED:
-            handleFocusChanged(false);
-            break;
-
-        case SDL_EVENT_WINDOW_FOCUS_GAINED:
-            handleFocusChanged(true);
-            break;
-
-        case SDL_EVENT_MOUSE_BUTTON_DOWN:
-            if (impl_->config.autoLockCursorOnFocus && !impl_->cursorLocked && impl_->connected &&
-                impl_->viewScreenGranted) {
-                setCursorLocked(true);
-            }
-            break;
-
-        case SDL_EVENT_KEY_DOWN: {
-            const char* name = SDL_GetKeyName(ev.key.key);
-            if (name != nullptr && name[0] != '\0') {
-                (void)processKeyChord(modifiersFromSdl(ev.key.mod), name);
-            }
-            break;
-        }
-
-        default:
-            break;
         }
     }
 
@@ -660,6 +706,12 @@ void GuestStreamViewport::shutdown() noexcept {
 
 bool GuestStreamViewport::isInitialized() const noexcept {
     return impl_ && impl_->initialized;
+}
+
+std::uint32_t GuestStreamViewport::windowId() const noexcept {
+    return (impl_ && impl_->window != nullptr)
+               ? static_cast<std::uint32_t>(SDL_GetWindowID(impl_->window))
+               : 0U;
 }
 
 ViewportDisplayMode GuestStreamViewport::displayMode() const noexcept {
@@ -689,6 +741,12 @@ media::RendererStats GuestStreamViewport::rendererStats() const noexcept {
 core::NativeGpuDeviceHandle GuestStreamViewport::nativeGpuDevice() const noexcept {
     return (impl_ && impl_->gpuContext) ? impl_->gpuContext->nativeDevice()
                                         : core::NativeGpuDeviceHandle{};
+}
+
+media::DisplayOutputInfo GuestStreamViewport::activeDisplay() const noexcept {
+    return (impl_ && impl_->gpuContext && impl_->gpuContext->isInitialized())
+               ? impl_->gpuContext->activeDisplay()
+               : media::DisplayOutputInfo{};
 }
 
 core::NativeWindowHandle GuestStreamViewport::nativeWindowHandle() const noexcept {

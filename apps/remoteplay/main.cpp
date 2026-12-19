@@ -3,8 +3,10 @@
 #include "remoteplay/core/Logging.hpp"
 #include "remoteplay/core/SingleInstance.hpp"
 #include "remoteplay/core/Version.hpp"
+#include "remoteplay/host/LiveHostEngine.hpp"
 #include "remoteplay/security/DeviceIdentity.hpp"
 #include "remoteplay/security/PairingCode.hpp"
+#include "remoteplay/security/SavedHostStore.hpp"
 #include "remoteplay/security/SecureKeystore.hpp"
 #include "remoteplay/security/TrustedDeviceStore.hpp"
 #include "remoteplay/session/ApplicationController.hpp"
@@ -17,6 +19,15 @@
 #include <filesystem>
 #include <iostream>
 #include <thread>
+
+#ifdef _WIN32
+// Hint Windows hybrid graphics drivers (NVIDIA Optimus / AMD Switchable Graphics) to bind
+// RemotePlay to the high-performance discrete GPU (NVENC / NVDEC 4:4:4 hardware silicon).
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001UL;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+#endif
 
 namespace {
 
@@ -117,16 +128,19 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    // Load or create persistent DPAPI-backed cryptographic DeviceIdentity (SEC-001) &
-    // TrustedDeviceStore
+    // Load or create persistent DPAPI-backed cryptographic DeviceIdentity (SEC-001),
+    // Host TrustedDeviceStore, and Guest SavedHostStore.
     auto keystore = security::createPlatformKeystore(profileDir / "keys");
+    std::shared_ptr<security::DeviceIdentity> localIdentity{};
     security::DevicePublicIdentity localPublicId{};
     auto pairingCodeMgr = std::make_shared<security::PairingCodeManager>();
     auto trustedStore = std::make_shared<security::TrustedDeviceStore>();
+    auto savedHostStore = std::make_shared<security::SavedHostStore>();
     if (keystore) {
         auto idRes = security::DeviceIdentity::loadOrCreate(*keystore);
         if (idRes.has_value()) {
-            localPublicId = idRes->publicIdentity();
+            localIdentity = std::make_shared<security::DeviceIdentity>(std::move(*idRes));
+            localPublicId = localIdentity->publicIdentity();
         } else {
             RP_LOG_WARN(core::LogCategory::Security, "Failed to load persistent DeviceIdentity: {}",
                         idRes.error().message);
@@ -135,12 +149,25 @@ int main(int argc, char* argv[]) {
             RP_LOG_WARN(core::LogCategory::Security, "Failed to load TrustedDeviceStore: {}",
                         st.error().message);
         }
+        if (auto st = savedHostStore->load(*keystore); !st.has_value()) {
+            RP_LOG_WARN(core::LogCategory::Security, "Failed to load SavedHostStore: {}",
+                        st.error().message);
+        }
     }
 
     session::ApplicationRuntimeConfig runtimeCfg{};
     runtimeCfg.appConfig = std::move(*loadedCfg);
     runtimeCfg.cliOptions = options;
     runtimeCfg.localDeviceId = localPublicId.deviceId;
+    runtimeCfg.hostFactory = [localIdentity, pairingCodeMgr, trustedStore]() {
+        host::LiveHostEngineConfig liveCfg{};
+        liveCfg.hostIdentity = localIdentity;
+        liveCfg.pairingCodeManager = pairingCodeMgr;
+        liveCfg.trustedDeviceStore = trustedStore;
+        liveCfg.requireTrustedOrPairing = true;
+        liveCfg.autoGeneratePairingCodeOnStart = true;
+        return std::make_unique<host::LiveHostEngine>(std::move(liveCfg));
+    };
     session::ApplicationController controller(std::move(runtimeCfg));
 
     auto ipcStartStatus =
@@ -182,9 +209,11 @@ int main(int argc, char* argv[]) {
     } else {
         ui::UnifiedAppContext uiCtx{};
         uiCtx.configPath = configPath;
+        uiCtx.localDeviceIdentity = localIdentity;
         uiCtx.localPublicIdentity = std::move(localPublicId);
         uiCtx.pairingCodeManager = pairingCodeMgr;
         uiCtx.trustedDeviceStore = trustedStore;
+        uiCtx.savedHostStore = savedHostStore;
         exitCode = ui::runUnifiedApp(controller, options, uiCtx);
     }
 

@@ -209,6 +209,19 @@ const core::AppConfig& ApplicationController::appConfig() const noexcept {
     return appConfig_;
 }
 
+void ApplicationController::updateAppConfig(core::AppConfig newConfig) {
+    std::scoped_lock lock(mutex_);
+    appConfig_ = std::move(newConfig);
+}
+
+host::HostRuntimeSnapshot ApplicationController::hostRuntimeSnapshot() const {
+    std::scoped_lock lock(mutex_);
+    if (!hostEngine_) {
+        return {};
+    }
+    return hostEngine_->runtimeSnapshot();
+}
+
 core::Status ApplicationController::switchModeLocked(AppMode targetMode) {
     if (currentMode_ == targetMode) {
         return {};

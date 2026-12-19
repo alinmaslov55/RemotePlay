@@ -77,6 +77,11 @@ public:
         return slots_[consumerIdx_];
     }
 
+    /// Consumer-only: returns true if an unconsumed newer frame is waiting.
+    [[nodiscard]] bool hasUnreadFrame() const noexcept {
+        return (sharedState_.load(std::memory_order_acquire) & kNewFrameBit) != 0U;
+    }
+
     /// Total number of unconsumed frames overwritten by newer frames (for telemetry).
     [[nodiscard]] std::uint64_t droppedFrameCount() const noexcept {
         return droppedCount_.load(std::memory_order_relaxed);

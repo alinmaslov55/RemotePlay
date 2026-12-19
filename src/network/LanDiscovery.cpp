@@ -6,17 +6,20 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <mutex>
 #include <stop_token>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #ifdef _WIN32
 // clang-format off
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <mswsock.h>
 // clang-format on
 #else
@@ -72,7 +75,105 @@ void closeNativeSocket(NativeSocket& s) noexcept {
 }
 #endif
 
+#ifdef _WIN32
+[[nodiscard]] bool isLikelyVirtualAdapterName(const wchar_t* wideStr) noexcept {
+    if (wideStr == nullptr) {
+        return false;
+    }
+    std::string lower;
+    for (const wchar_t* p = wideStr; *p != L'\0'; ++p) {
+        const unsigned int ch = static_cast<unsigned int>(*p);
+        lower.push_back(ch < 128U ? static_cast<char>(std::tolower(static_cast<unsigned char>(ch)))
+                                  : '?');
+    }
+    static constexpr std::array<std::string_view, 11> kVirtualTokens = {
+        "virtualbox", "vmware",    "hyper-v",  "vethernet", "wsl",  "loopback",
+        "virtual",    "tailscale", "zerotier", "wireguard", "tap-",
+    };
+    for (const auto tok : kVirtualTokens) {
+        if (lower.find(tok) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+struct LanIpv4Interface {
+    std::array<std::uint8_t, 4> addr{};
+    int priority{0}; // Higher = preferred physical LAN NIC
+};
+
+[[nodiscard]] std::vector<LanIpv4Interface> enumerateActiveLanIpv4Interfaces() {
+    std::vector<LanIpv4Interface> result;
+#ifdef _WIN32
+    ULONG bufLen = 16384U;
+    std::vector<std::uint8_t> buffer(bufLen);
+    ULONG rc = ERROR_BUFFER_OVERFLOW;
+    for (int attempt = 0; attempt < 3 && rc == ERROR_BUFFER_OVERFLOW; ++attempt) {
+        buffer.resize(bufLen);
+        rc = GetAdaptersAddresses(AF_INET,
+                                  GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST |
+                                      GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                  nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()),
+                                  &bufLen);
+    }
+    if (rc == NO_ERROR) {
+        for (const auto* adapter = reinterpret_cast<const IP_ADAPTER_ADDRESSES*>(buffer.data());
+             adapter != nullptr; adapter = adapter->Next) {
+            if (adapter->OperStatus != IfOperStatusUp ||
+                adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK || adapter->IfType == IF_TYPE_TUNNEL) {
+                continue;
+            }
+            const bool isVirtual = isLikelyVirtualAdapterName(adapter->Description) ||
+                                   isLikelyVirtualAdapterName(adapter->FriendlyName);
+            const bool hasGateway = (adapter->FirstGatewayAddress != nullptr);
+            const bool isLanMedia = (adapter->IfType == IF_TYPE_ETHERNET_CSMACD ||
+                                     adapter->IfType == IF_TYPE_IEEE80211);
+
+            for (const auto* ua = adapter->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+                if (ua->Address.lpSockaddr == nullptr ||
+                    ua->Address.lpSockaddr->sa_family != AF_INET) {
+                    continue;
+                }
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(ua->Address.lpSockaddr);
+                std::array<std::uint8_t, 4> bytes{};
+                std::memcpy(bytes.data(), &sin->sin_addr, 4U);
+                if (bytes[0] == 127U || (bytes[0] == 169U && bytes[1] == 254U) ||
+                    (bytes[0] == 0U && bytes[1] == 0U && bytes[2] == 0U && bytes[3] == 0U)) {
+                    continue;
+                }
+                int prio = 0;
+                if (!isVirtual) {
+                    prio += 100;
+                }
+                if (hasGateway) {
+                    prio += 40;
+                }
+                if (isLanMedia) {
+                    prio += 20;
+                }
+                if (adapter->IfType == IF_TYPE_ETHERNET_CSMACD) {
+                    prio += 5; // Prefer wired GbE/2.5GbE over Wi-Fi when both active
+                }
+                result.push_back(LanIpv4Interface{bytes, prio});
+            }
+        }
+        std::stable_sort(result.begin(), result.end(),
+                         [](const LanIpv4Interface& a, const LanIpv4Interface& b) {
+                             return a.priority > b.priority;
+                         });
+    }
+#endif
+    return result;
+}
+
 [[nodiscard]] std::array<std::uint8_t, 4> detectPrimaryLanIpv4() noexcept {
+    const auto ifaces = enumerateActiveLanIpv4Interfaces();
+    if (!ifaces.empty()) {
+        return ifaces.front().addr;
+    }
+
     std::array<std::uint8_t, 4> result = {127U, 0U, 0U, 1U};
     NativeSocket probe = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (probe == kInvalidSocket) {
@@ -152,6 +253,13 @@ void closeNativeSocket(NativeSocket& s) noexcept {
 
     ip_mreq mreq{};
     if (inet_pton(AF_INET, groupIp, &mreq.imr_multiaddr) == 1) {
+        const auto ifaces = enumerateActiveLanIpv4Interfaces();
+        for (const auto& iface : ifaces) {
+            ip_mreq mreqIface = mreq;
+            std::memcpy(&mreqIface.imr_interface, iface.addr.data(), 4U);
+            (void)setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                             reinterpret_cast<const char*>(&mreqIface), sizeof(mreqIface));
+        }
         mreq.imr_interface.s_addr = htonl(INADDR_ANY);
         (void)setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq),
                          sizeof(mreq));
@@ -178,10 +286,36 @@ void sendMulticastAndOptionalLoopback(NativeSocket sock, std::span<const std::by
     dst.sin_port = htons(port);
     inet_pton(AF_INET, groupIp, &dst.sin_addr);
 
-    const int sent =
-        sendto(sock, reinterpret_cast<const char*>(data.data()), static_cast<int>(data.size()), 0,
-               reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
-    if (sent <= 0 && enableLoopback) {
+    bool anySent = false;
+    const auto ifaces = enumerateActiveLanIpv4Interfaces();
+    for (const auto& iface : ifaces) {
+        in_addr ifAddr{};
+        std::memcpy(&ifAddr, iface.addr.data(), 4U);
+        if (setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&ifAddr),
+                       sizeof(ifAddr)) == 0) {
+            const int sent = sendto(sock, reinterpret_cast<const char*>(data.data()),
+                                    static_cast<int>(data.size()), 0,
+                                    reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+            if (sent > 0) {
+                anySent = true;
+            }
+        }
+    }
+
+    if (!anySent) {
+        in_addr anyAddr{};
+        anyAddr.s_addr = htonl(INADDR_ANY);
+        (void)setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&anyAddr),
+                         sizeof(anyAddr));
+        const int sent =
+            sendto(sock, reinterpret_cast<const char*>(data.data()), static_cast<int>(data.size()),
+                   0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+        if (sent > 0) {
+            anySent = true;
+        }
+    }
+
+    if (!anySent && enableLoopback) {
         // Offline fallback when no active NIC has a multicast route: send directly to loopback.
         dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         (void)sendto(sock, reinterpret_cast<const char*>(data.data()),

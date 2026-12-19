@@ -76,6 +76,8 @@ struct HostSessionStats {
     std::uint64_t rpiCount{0U};
     std::size_t activeThreads{0U};
     std::size_t activeResources{0U};
+    std::string activeGuestName{};
+    std::string activeCodecSummary{};
     std::string lastExplanation{};
 };
 

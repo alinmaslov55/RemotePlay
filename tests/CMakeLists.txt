@@ -33,6 +33,7 @@ if(WIN32)
         guest_viewport_test.cpp
         hw_decoder_test.cpp
         nvenc_encoder_test.cpp
+        phase1_5_hardening_test.cpp
         ui_shell_test.cpp
     )
 endif()

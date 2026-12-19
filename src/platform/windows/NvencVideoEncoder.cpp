@@ -337,7 +337,35 @@ public:
 
         if (gpuDevice.backend == core::GpuBackend::D3D11) {
             auto* d3d11Dev = static_cast<ID3D11Device*>(gpuDevice.device);
-            d3d11Device_ = d3d11Dev;
+            ComPtr<IDXGIDevice> dxgiDev;
+            ComPtr<IDXGIAdapter> adapter;
+            DXGI_ADAPTER_DESC adapterDesc{};
+            const bool isNvidia = SUCCEEDED(d3d11Dev->QueryInterface(IID_PPV_ARGS(&dxgiDev))) &&
+                                  SUCCEEDED(dxgiDev->GetAdapter(&adapter)) &&
+                                  SUCCEEDED(adapter->GetDesc(&adapterDesc)) &&
+                                  (adapterDesc.VendorId == 0x10DEU);
+
+            if (isNvidia) {
+                d3d11Device_ = d3d11Dev;
+                crossAdapterBridge_ = false;
+            } else {
+                // Hybrid Optimus laptop: DXGI capture lives on the iGPU driving monitor 0,
+                // while NVENC silicon lives on the discrete NVIDIA adapter. Create a dedicated
+                // NVIDIA D3D11 device and transfer surfaces GPU-to-GPU via shared DXGI textures.
+                auto nvDevRes = createNvidiaD3D11Device();
+                if (!nvDevRes.has_value()) {
+                    shutdown();
+                    return std::unexpected(std::move(nvDevRes.error()));
+                }
+                sourceD3d11Device_ = d3d11Dev;
+                d3d11Dev->GetImmediateContext(&sourceD3d11Context_);
+                d3d11Device_ = std::move(*nvDevRes);
+                crossAdapterBridge_ = true;
+                RP_LOG_INFO(core::LogCategory::Encode,
+                            "Hybrid GPU detected (capture vendor=0x{:04X}); enabled zero-CPU-copy "
+                            "cross-adapter DXGI shared-texture bridge to NVIDIA NVENC",
+                            adapterDesc.VendorId);
+            }
         } else {
             auto* d3d12Dev = static_cast<ID3D12Device*>(gpuDevice.device);
             d3d12Device_ = d3d12Dev;
@@ -429,8 +457,17 @@ public:
         // Drain any pending cross-thread Reference Picture Invalidation requests.
         drainReferenceInvalidations(hints);
 
+        core::NativeGpuTextureHandle encodeSurface = frame.surface;
+        if (crossAdapterBridge_) {
+            auto bridged = bridgeCrossAdapterD3D11Surface(frame.surface);
+            if (!bridged.has_value()) {
+                return std::unexpected(std::move(bridged.error()));
+            }
+            encodeSurface = *bridged;
+        }
+
         // Register (cached, zero steady-state allocations) and map the VRAM surface.
-        auto regRes = acquireRegisteredResource(frame.surface, nvFmt);
+        auto regRes = acquireRegisteredResource(encodeSurface, nvFmt);
         if (!regRes.has_value()) {
             return std::unexpected(std::move(regRes.error()));
         }
@@ -682,6 +719,14 @@ public:
         d3d12BitstreamResource_.Reset();
         d3d12Device_.Reset();
         d3d11Device_.Reset();
+        nvSharedTex_.Reset();
+        srcSharedTex_.Reset();
+        sourceD3d11Context_.Reset();
+        sourceD3d11Device_.Reset();
+        sharedWidth_ = 0U;
+        sharedHeight_ = 0U;
+        sharedFormat_ = DXGI_FORMAT_UNKNOWN;
+        crossAdapterBridge_ = false;
 
         nvLib_.unload();
 
@@ -723,7 +768,9 @@ private:
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS openParams{};
         openParams.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
         openParams.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
-        openParams.device = gpuDevice_.device;
+        openParams.device = (gpuDevice_.backend == core::GpuBackend::D3D11)
+                                ? static_cast<void*>(d3d11Device_.Get())
+                                : static_cast<void*>(d3d12Device_.Get());
         openParams.apiVersion = nvLib_.apiVersion();
 
         const NVENCSTATUS openStatus = nvLib_.fn().nvEncOpenEncodeSessionEx(&openParams, &session_);
@@ -1370,10 +1417,120 @@ private:
         }
     }
 
+    [[nodiscard]] static core::Result<ComPtr<ID3D11Device>> createNvidiaD3D11Device() {
+        ComPtr<IDXGIFactory1> factory;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) {
+            return core::makeError(core::ErrorCode::EncoderError,
+                                   "CreateDXGIFactory1 failed while locating NVIDIA adapter");
+        }
+        for (UINT idx = 0U;; ++idx) {
+            ComPtr<IDXGIAdapter1> adapter;
+            if (factory->EnumAdapters1(idx, &adapter) == DXGI_ERROR_NOT_FOUND) {
+                break;
+            }
+            DXGI_ADAPTER_DESC1 desc{};
+            if (FAILED(adapter->GetDesc1(&desc))) {
+                continue;
+            }
+            if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0U || desc.VendorId != 0x10DEU) {
+                continue;
+            }
+            const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+            ComPtr<ID3D11Device> dev;
+            ComPtr<ID3D11DeviceContext> ctx;
+            HRESULT hr = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                           D3D11_CREATE_DEVICE_VIDEO_SUPPORT |
+                                               D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                           levels, 2U, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+            if (SUCCEEDED(hr) && dev) {
+                ComPtr<ID3D11Multithread> mt;
+                if (SUCCEEDED(dev.As(&mt)) && mt) {
+                    mt->SetMultithreadProtected(TRUE);
+                }
+                return dev;
+            }
+        }
+        return core::makeError(core::ErrorCode::EncoderError,
+                               "No NVIDIA GPU adapter found for hybrid cross-adapter NVENC");
+    }
+
+    [[nodiscard]] core::Result<core::NativeGpuTextureHandle>
+    bridgeCrossAdapterD3D11Surface(const core::NativeGpuTextureHandle& srcSurface) {
+        if (!sourceD3d11Device_ || !sourceD3d11Context_ || !d3d11Device_) {
+            return core::makeError(core::ErrorCode::NotInitialized,
+                                   "Hybrid NVENC cross-adapter bridge is not initialized");
+        }
+        auto* srcTex = static_cast<ID3D11Texture2D*>(srcSurface.texture);
+        D3D11_TEXTURE2D_DESC srcDesc{};
+        srcTex->GetDesc(&srcDesc);
+
+        if (!srcSharedTex_ || !nvSharedTex_ || sharedWidth_ != srcDesc.Width ||
+            sharedHeight_ != srcDesc.Height || sharedFormat_ != srcDesc.Format) {
+            srcSharedTex_.Reset();
+            nvSharedTex_.Reset();
+
+            D3D11_TEXTURE2D_DESC sharedDesc{};
+            sharedDesc.Width = srcDesc.Width;
+            sharedDesc.Height = srcDesc.Height;
+            sharedDesc.MipLevels = 1U;
+            sharedDesc.ArraySize = 1U;
+            sharedDesc.Format = srcDesc.Format;
+            sharedDesc.SampleDesc.Count = 1U;
+            sharedDesc.Usage = D3D11_USAGE_DEFAULT;
+            sharedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            sharedDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+            if (FAILED(sourceD3d11Device_->CreateTexture2D(&sharedDesc, nullptr, &srcSharedTex_)) ||
+                !srcSharedTex_) {
+                return core::makeError(core::ErrorCode::EncoderError,
+                                       "Failed to allocate cross-adapter shared D3D11 texture");
+            }
+            ComPtr<IDXGIResource> dxgiRes;
+            HANDLE sharedHandle = nullptr;
+            if (FAILED(srcSharedTex_.As(&dxgiRes)) ||
+                FAILED(dxgiRes->GetSharedHandle(&sharedHandle)) || sharedHandle == nullptr) {
+                srcSharedTex_.Reset();
+                return core::makeError(core::ErrorCode::EncoderError,
+                                       "Failed to export DXGI shared handle for hybrid NVENC");
+            }
+            if (FAILED(
+                    d3d11Device_->OpenSharedResource(sharedHandle, IID_PPV_ARGS(&nvSharedTex_))) ||
+                !nvSharedTex_) {
+                srcSharedTex_.Reset();
+                return core::makeError(core::ErrorCode::EncoderError,
+                                       "Failed to open DXGI shared texture on NVIDIA D3D11 device");
+            }
+            sharedWidth_ = srcDesc.Width;
+            sharedHeight_ = srcDesc.Height;
+            sharedFormat_ = srcDesc.Format;
+        }
+
+        if (srcDesc.ArraySize > 1U) {
+            sourceD3d11Context_->CopySubresourceRegion(srcSharedTex_.Get(), 0U, 0U, 0U, 0U, srcTex,
+                                                       srcSurface.subresourceIndex, nullptr);
+        } else {
+            sourceD3d11Context_->CopyResource(srcSharedTex_.Get(), srcTex);
+        }
+        sourceD3d11Context_->Flush();
+
+        core::NativeGpuTextureHandle out = srcSurface;
+        out.texture = nvSharedTex_.Get();
+        out.subresourceIndex = 0U;
+        return out;
+    }
+
     NvencLibrary nvLib_{};
     core::NativeGpuDeviceHandle gpuDevice_{};
     ComPtr<ID3D11Device> d3d11Device_{};
     ComPtr<ID3D12Device> d3d12Device_{};
+    ComPtr<ID3D11Device> sourceD3d11Device_{};
+    ComPtr<ID3D11DeviceContext> sourceD3d11Context_{};
+    ComPtr<ID3D11Texture2D> srcSharedTex_{};
+    ComPtr<ID3D11Texture2D> nvSharedTex_{};
+    UINT sharedWidth_{0U};
+    UINT sharedHeight_{0U};
+    DXGI_FORMAT sharedFormat_{DXGI_FORMAT_UNKNOWN};
+    bool crossAdapterBridge_{false};
 
     void* session_{nullptr};
     NV_ENC_OUTPUT_PTR d3d11BitstreamBuffer_{nullptr};

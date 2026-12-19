@@ -54,6 +54,7 @@ add_library(
         security/DeviceIdentity.cpp
         security/PairingCode.cpp
         security/PairingHandshake.cpp
+        security/SavedHostStore.cpp
         security/SecurityStub.cpp
         security/TrustedDeviceStore.cpp
         security/WindowsDpapiKeystore.cpp
@@ -206,7 +207,7 @@ target_link_libraries(
         nlohmann_json::nlohmann_json
 )
 if(WIN32)
-    target_link_libraries(rp_network PRIVATE ws2_32)
+    target_link_libraries(rp_network PRIVATE ws2_32 iphlpapi)
     if(MSVC)
         # Upstream libdatachannel exports `struct RTC_CPP_EXPORT Message : std::vector<std::byte>`
         # when built as a DLL with RTC_ENABLE_MEDIA=1, causing LNK2005 on non-LTCG MSVC builds
@@ -230,7 +231,14 @@ target_link_libraries(
 )
 
 # 7. rp_host (isolated Host engine)
-add_library(rp_host STATIC host/HostEngine.cpp host/HostSession.cpp host/HostStub.cpp)
+add_library(
+    rp_host
+    STATIC
+        host/HostEngine.cpp
+        host/HostSession.cpp
+        host/HostStub.cpp
+        host/LiveHostEngine.cpp
+)
 add_library(RemotePlay::Host ALIAS rp_host)
 target_include_directories(rp_host PUBLIC "${RP_INCLUDE_DIR}")
 target_link_libraries(

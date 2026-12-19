@@ -1,7 +1,7 @@
 #include "remoteplay/guest/GuestSession.hpp"
 
+#include "remoteplay/core/Clock.hpp"
 #include "remoteplay/core/Logging.hpp"
-#include "remoteplay/core/SpscQueue.hpp"
 #include "remoteplay/core/StoppableWorker.hpp"
 #include "remoteplay/core/TripleBufferMailbox.hpp"
 #include "remoteplay/core/WaitableSignal.hpp"
@@ -33,7 +33,7 @@ namespace remoteplay::guest {
 namespace {
 
 constexpr std::uint32_t kDefaultVideoSsrc = 0x52505601U;
-constexpr std::size_t kEncodedPacketSlotCount = 16U;
+constexpr std::size_t kEncodedPacketSlotCount = 4U;
 
 struct EncodedPacketSlot {
     std::vector<std::byte> storage{};
@@ -82,6 +82,7 @@ struct GuestSession::Impl {
     // Networking stack
     network::LanHostBrowser browser{};
     std::unique_ptr<network::PeerConnection> peerConnection{};
+    mutable std::mutex videoTrackMutex{};
     std::shared_ptr<network::MediaTrack> videoTrack{};
     network::DataChannelMultiplexer dataMux{};
     network::MediaTransportReceiver mediaReceiver{};
@@ -90,15 +91,24 @@ struct GuestSession::Impl {
     bool rendererInitialized{false};
     bool audioInitialized{false};
 
-    // Pre-allocated zero-allocation encoded packet ring (MediaReceiver -> DecodeWorker)
+    // Pre-allocated zero-allocation encoded packet ring (MediaReceiver -> DecodeWorker).
+    // Guarded by encodedRingMutex so drop-oldest backpressure on RX + consume on DecodeWorker is
+    // strictly race-free (fixes the dual-consumer/dual-producer SPSC violation).
     std::array<EncodedPacketSlot, kEncodedPacketSlotCount> encodedSlots{};
-    core::SpscQueue<std::size_t, kEncodedPacketSlotCount> freeSlotQueue{};
-    core::SpscQueue<std::size_t, kEncodedPacketSlotCount> readySlotQueue{};
-    core::WaitableSignal decodeSignal{};
+    std::mutex encodedRingMutex{};
+    std::condition_variable encodedRingCv{};
+    std::array<std::size_t, kEncodedPacketSlotCount> freeRing{};
+    std::size_t freeCount{0U};
+    std::array<std::size_t, kEncodedPacketSlotCount> readyRing{};
+    std::size_t readyHead{0U};
+    std::size_t readyCount{0U};
 
-    // Zero-copy Latest-Frame-Wins mailbox (DecodeWorker -> RenderWorker)
+    // Zero-copy Latest-Frame-Wins mailbox (DecodeWorker -> RenderWorker / external UI pull)
     core::TripleBufferMailbox<core::GpuVideoFrame> renderMailbox{};
     core::WaitableSignal renderSignal{};
+    std::mutex renderWakeMutex{};
+    std::condition_variable renderWakeCv{};
+    std::uint64_t renderWakeEpoch{0U};
 
     core::StoppableWorker decodeWorker{};
     core::StoppableWorker renderWorker{};
@@ -118,15 +128,20 @@ struct GuestSession::Impl {
     std::atomic<bool> stopping{false};
 
     void initEncodedRing(std::size_t maxFrameBytes) {
-        std::size_t discard = 0U;
-        while (freeSlotQueue.tryPop(discard)) {
-        }
-        while (readySlotQueue.tryPop(discard)) {
-        }
+        std::lock_guard<std::mutex> lock(encodedRingMutex);
+        freeCount = 0U;
+        readyHead = 0U;
+        readyCount = 0U;
         for (std::size_t i = 0U; i < kEncodedPacketSlotCount; ++i) {
             encodedSlots[i].storage.resize(maxFrameBytes);
             encodedSlots[i].payloadBytes = 0U;
-            (void)freeSlotQueue.tryPush(i);
+            freeRing[freeCount++] = i;
+        }
+    }
+
+    void pushFreeSlotLocked(std::size_t slotIdx) noexcept {
+        if (freeCount < kEncodedPacketSlotCount) {
+            freeRing[freeCount++] = slotIdx;
         }
     }
 
@@ -145,15 +160,19 @@ struct GuestSession::Impl {
         streamingActive.store(false, std::memory_order_release);
         decodeWorker.requestStop();
         renderWorker.requestStop();
-        decodeSignal.notifyAll();
+        encodedRingCv.notify_all();
         renderSignal.notifyAll();
+        renderWakeCv.notify_all();
         decodeWorker.stopAndJoin();
         renderWorker.stopAndJoin();
 
-        // Reclaim any in-flight encoded slots back to free queue
-        std::size_t idx = 0U;
-        while (readySlotQueue.tryPop(idx)) {
-            (void)freeSlotQueue.tryPush(idx);
+        // Reclaim any in-flight encoded slots back to free ring
+        std::lock_guard<std::mutex> lock(encodedRingMutex);
+        while (readyCount > 0U) {
+            const std::size_t idx = readyRing[readyHead];
+            readyHead = (readyHead + 1U) % kEncodedPacketSlotCount;
+            --readyCount;
+            pushFreeSlotLocked(idx);
         }
     }
 
@@ -164,42 +183,75 @@ struct GuestSession::Impl {
         videoPacketsReceived.fetch_add(1U, std::memory_order_relaxed);
 
         std::size_t slotIdx = 0U;
-        if (!freeSlotQueue.tryPop(slotIdx)) {
-            // Drop oldest queued encoded frame to keep low latency if decoder stalls
-            if (!readySlotQueue.tryPop(slotIdx)) {
+        {
+            std::lock_guard<std::mutex> lock(encodedRingMutex);
+            if (freeCount > 0U) {
+                slotIdx = freeRing[--freeCount];
+            } else if (readyCount > 0U) {
+                // Drop oldest queued encoded frame to keep latency bounded under decode stall
+                slotIdx = readyRing[readyHead];
+                readyHead = (readyHead + 1U) % kEncodedPacketSlotCount;
+                --readyCount;
+            } else {
                 return;
             }
-        }
 
-        auto& slot = encodedSlots[slotIdx];
-        if (frame.payload.size() > slot.storage.size()) {
-            (void)freeSlotQueue.tryPush(slotIdx);
-            return;
-        }
-        if (!frame.payload.empty()) {
-            std::memcpy(slot.storage.data(), frame.payload.data(), frame.payload.size());
-        }
-        slot.payloadBytes = frame.payload.size();
-        slot.codec = frame.codec;
-        slot.colorSpace = frame.colorSpace;
-        slot.frameIndex = frame.frameIndex;
-        slot.captureTimestampUs = frame.captureTimestampUs;
-        slot.encodeCompleteTimestampUs = frame.encodeCompleteTimestampUs;
-        slot.isIdr = frame.isIdr;
+            auto& slot = encodedSlots[slotIdx];
+            if (frame.payload.size() > slot.storage.size()) {
+                pushFreeSlotLocked(slotIdx);
+                RP_LOG_WARN(core::LogCategory::Decode,
+                            "Dropped oversized encoded video frame ({} bytes > {} byte ring cap)",
+                            frame.payload.size(), slot.storage.size());
+                return;
+            }
+            if (!frame.payload.empty()) {
+                std::memcpy(slot.storage.data(), frame.payload.data(), frame.payload.size());
+            }
+            slot.payloadBytes = frame.payload.size();
+            slot.codec = frame.codec;
+            slot.colorSpace = frame.colorSpace;
+            slot.frameIndex = frame.frameIndex;
+            slot.captureTimestampUs = frame.captureTimestampUs;
+            slot.encodeCompleteTimestampUs = frame.encodeCompleteTimestampUs;
+            slot.isIdr = frame.isIdr;
 
-        if (readySlotQueue.tryPush(slotIdx)) {
-            decodeSignal.notifyOne();
-        } else {
-            (void)freeSlotQueue.tryPush(slotIdx);
+            const std::size_t tail = (readyHead + readyCount) % kEncodedPacketSlotCount;
+            readyRing[tail] = slotIdx;
+            ++readyCount;
         }
+        encodedRingCv.notify_one();
     }
 
     void decodeLoop(std::stop_token st) {
         while (!st.stop_requested() && streamingActive.load(std::memory_order_acquire)) {
-            const std::uint32_t epoch = decodeSignal.currentEpoch();
+            // Poll MediaTransportReceiver timeouts every ~1 ms so isolated packet loss exceeding
+            // Cauchy RS parity automatically triggers Fast NACK / RPI / PLI recovery.
+            if (mediaReceiverInitialized) {
+                mediaReceiver.pollTimeouts(core::nowUs());
+            }
+
             std::size_t slotIdx = 0U;
-            if (!readySlotQueue.tryPop(slotIdx)) {
-                decodeSignal.waitAfter(epoch, st);
+            bool hasSlot = false;
+            {
+                std::unique_lock<std::mutex> lock(encodedRingMutex);
+                if (readyCount == 0U) {
+                    encodedRingCv.wait_for(lock, std::chrono::milliseconds(1), [&]() {
+                        return st.stop_requested() ||
+                               !streamingActive.load(std::memory_order_acquire) || readyCount > 0U;
+                    });
+                }
+                if (st.stop_requested() || !streamingActive.load(std::memory_order_acquire)) {
+                    break;
+                }
+                if (readyCount > 0U) {
+                    slotIdx = readyRing[readyHead];
+                    readyHead = (readyHead + 1U) % kEncodedPacketSlotCount;
+                    --readyCount;
+                    hasSlot = true;
+                }
+            }
+
+            if (!hasSlot) {
                 continue;
             }
 
@@ -218,6 +270,11 @@ struct GuestSession::Impl {
                     framesDecoded.fetch_add(1U, std::memory_order_relaxed);
                     (void)renderMailbox.publish(gpu);
                     renderSignal.notifyOne();
+                    {
+                        std::lock_guard<std::mutex> wakeLock(renderWakeMutex);
+                        ++renderWakeEpoch;
+                    }
+                    renderWakeCv.notify_one();
                 });
                 if (!decSt.has_value()) {
                     RP_LOG_WARN(core::LogCategory::Decode, "Guest decode error: {}",
@@ -225,7 +282,10 @@ struct GuestSession::Impl {
                 }
             }
 
-            (void)freeSlotQueue.tryPush(slotIdx);
+            {
+                std::lock_guard<std::mutex> lock(encodedRingMutex);
+                pushFreeSlotLocked(slotIdx);
+            }
         }
     }
 
@@ -272,9 +332,15 @@ struct GuestSession::Impl {
                             std::span<const std::byte>(buf.data(), n));
     }
 
+    [[nodiscard]] core::NativeGpuDeviceHandle activeGpuDeviceHandle() const noexcept {
+        if (deps.externalGpuDevice.valid()) {
+            return deps.externalGpuDevice;
+        }
+        return deps.gpuContext ? deps.gpuContext->nativeDevice() : core::NativeGpuDeviceHandle{};
+    }
+
     [[nodiscard]] core::Status configureGuestPipeline(const protocol::NegotiatedConfigCommit& cfg) {
-        const core::NativeGpuDeviceHandle gpuDev =
-            deps.gpuContext ? deps.gpuContext->nativeDevice() : core::NativeGpuDeviceHandle{};
+        const core::NativeGpuDeviceHandle gpuDev = activeGpuDeviceHandle();
 
         // 1. Hardware Video Decoder (re-initialize cleanly on codec/color change)
         if (deps.videoDecoder) {
@@ -290,8 +356,8 @@ struct GuestSession::Impl {
             decoderInitialized = true;
         }
 
-        // 2. Flip-Model Video Renderer
-        if (deps.videoRenderer) {
+        // 2. Flip-Model Video Renderer (skipped when externalRenderPull owns presentation)
+        if (!deps.externalRenderPull && deps.videoRenderer) {
             if (!rendererInitialized) {
                 const auto rendCfg =
                     media::buildGuestRendererConfig(cfg, guestDisplay, config.qualityPolicy);
@@ -340,8 +406,13 @@ struct GuestSession::Impl {
                     }
                 },
                 [this](std::span<const std::byte> feedbackPkt) {
-                    if (videoTrack && videoTrack->isOpen()) {
-                        (void)videoTrack->sendRtpPacket(feedbackPkt);
+                    std::shared_ptr<network::MediaTrack> trackCopy;
+                    {
+                        std::lock_guard<std::mutex> lock(videoTrackMutex);
+                        trackCopy = videoTrack;
+                    }
+                    if (trackCopy && trackCopy->isOpen()) {
+                        (void)trackCopy->sendRtpPacket(feedbackPkt);
                     }
                 });
             if (!st.has_value()) {
@@ -356,8 +427,10 @@ struct GuestSession::Impl {
     void startPipelineWorkers() {
         streamingActive.store(true, std::memory_order_release);
         if (deps.videoDecoder) {
-            renderWorker.start("RP-GuestRender", core::ThreadRole::Render,
-                               [this](std::stop_token st) { renderLoop(std::move(st)); });
+            if (!deps.externalRenderPull) {
+                renderWorker.start("RP-GuestRender", core::ThreadRole::Render,
+                                   [this](std::stop_token st) { renderLoop(std::move(st)); });
+            }
             decodeWorker.start("RP-GuestDecode", core::ThreadRole::Decode,
                                [this](std::stop_token st) { decodeLoop(std::move(st)); });
         }
@@ -505,7 +578,8 @@ struct GuestSession::Impl {
         deps = std::move(inDeps);
         initEncodedRing(config.maxEncodedFrameBytes);
 
-        if (!deps.displayOverride.has_value() && !deps.gpuContext) {
+        if (!deps.displayOverride.has_value() && !deps.gpuContext &&
+            !deps.externalGpuDevice.valid()) {
             deps.gpuContext = media::createPlatformGpuContext();
             if (deps.gpuContext) {
                 if (auto st = deps.gpuContext->initializeForMonitor(0U); !st.has_value()) {
@@ -524,26 +598,27 @@ struct GuestSession::Impl {
             guestDisplay.colorSpace = core::ColorSpaceInfo::sdrBt709Full444();
         }
 
+        const core::NativeGpuDeviceHandle gpuDev = activeGpuDeviceHandle();
         if (deps.decoderCapabilitiesOverride.has_value()) {
             decoderCaps = *deps.decoderCapabilitiesOverride;
         } else if (deps.videoDecoder) {
             decoderCaps = deps.videoDecoder->capabilities();
-        } else if (deps.gpuContext && deps.gpuContext->isInitialized()) {
-            auto probed = media::probeDecoderCapabilities(deps.gpuContext->nativeDevice());
+        } else if (gpuDev.valid()) {
+            auto probed = media::probeDecoderCapabilities(gpuDev);
             if (probed.has_value()) {
                 decoderCaps = *probed;
             }
         }
 
-        if (!deps.videoDecoder && deps.gpuContext && deps.gpuContext->isInitialized()) {
+        if (!deps.videoDecoder && gpuDev.valid()) {
             media::DecoderOptions decOpts{};
             decOpts.preferredBackend = media::DecoderBackend::Auto;
             decOpts.allowSoftwareFallback = config.qualityPolicy.allowSoftwareFallback;
             deps.videoDecoder = media::createPlatformVideoDecoder(decOpts);
         }
 
-        if (!deps.videoRenderer && deps.windowHandle.valid() && deps.gpuContext &&
-            deps.gpuContext->isInitialized()) {
+        if (!deps.externalRenderPull && !deps.videoRenderer && deps.windowHandle.valid() &&
+            gpuDev.valid()) {
             deps.videoRenderer = media::createPlatformVideoRenderer();
         }
 
@@ -592,8 +667,11 @@ struct GuestSession::Impl {
         if (!trackRes.has_value()) {
             return std::unexpected(std::move(trackRes.error()));
         }
-        videoTrack = *trackRes;
-        videoTrack->onRtpPacket([this](std::span<const std::byte> rtpPkt) {
+        {
+            std::lock_guard<std::mutex> lock(videoTrackMutex);
+            videoTrack = *trackRes;
+        }
+        (*trackRes)->onRtpPacket([this](std::span<const std::byte> rtpPkt) {
             if (mediaReceiverInitialized) {
                 mediaReceiver.onIncomingPacket(rtpPkt);
             }
@@ -676,15 +754,14 @@ struct GuestSession::Impl {
         // 1. Stop discovery browser first
         browser.stop();
 
-        // 2. Detach inbound media track callback & shut down MediaTransportReceiver
-        if (videoTrack) {
-            videoTrack->onRtpPacket(nullptr);
+        // 2. Detach inbound media track callback, stop workers, then shut down
+        // MediaTransportReceiver
+        {
+            std::lock_guard<std::mutex> lock(videoTrackMutex);
+            if (videoTrack) {
+                videoTrack->onRtpPacket(nullptr);
+            }
         }
-        if (mediaReceiverInitialized) {
-            mediaReceiver.shutdown();
-            mediaReceiverInitialized = false;
-        }
-
         // 3. Stop & join serialized control coordinator thread
         if (eventThread.joinable()) {
             eventThread.request_stop();
@@ -696,16 +773,27 @@ struct GuestSession::Impl {
             eventQueue.clear();
         }
 
-        // 4. Stop & join Render + Decode pipeline workers
+        // 4. Stop & join Render + Decode pipeline workers (stops pollTimeouts calls first)
         stopPipelineWorkers();
+
+        if (mediaReceiverInitialized) {
+            mediaReceiver.shutdown();
+            mediaReceiverInitialized = false;
+        }
 
         // 5. Notify Host disconnect & tear down network handles
         if (dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
             (void)dataMux.sendDisconnectImmediate(0U);
         }
-        if (videoTrack) {
-            videoTrack->close();
-            videoTrack.reset();
+        {
+            std::shared_ptr<network::MediaTrack> trackToClose;
+            {
+                std::lock_guard<std::mutex> lock(videoTrackMutex);
+                trackToClose = std::move(videoTrack);
+            }
+            if (trackToClose) {
+                trackToClose->close();
+            }
         }
         dataMux.shutdown();
         if (peerConnection) {
@@ -921,6 +1009,32 @@ core::Status GuestSession::requestKeyframe() {
                                std::span<const std::byte>(buf.data(), n));
 }
 
+bool GuestSession::tryAcquireLatestDecodedFrame(core::GpuVideoFrame& out) noexcept {
+    if (!impl_) {
+        return false;
+    }
+    if (!impl_->renderMailbox.tryAcquireLatest()) {
+        return false;
+    }
+    out = impl_->renderMailbox.readSlot();
+    return true;
+}
+
+bool GuestSession::waitForDecodedFrame(std::uint32_t timeoutMs) noexcept {
+    if (!impl_ || !impl_->streamingActive.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (impl_->renderMailbox.hasUnreadFrame()) {
+        return true;
+    }
+    std::unique_lock<std::mutex> lock(impl_->renderWakeMutex);
+    const std::uint64_t seenEpoch = impl_->renderWakeEpoch;
+    return impl_->renderWakeCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&]() {
+        return !impl_->streamingActive.load(std::memory_order_acquire) ||
+               impl_->renderWakeEpoch != seenEpoch || impl_->renderMailbox.hasUnreadFrame();
+    });
+}
+
 void GuestSession::stop() noexcept {
     if (impl_) {
         impl_->teardownAll();
@@ -988,8 +1102,11 @@ std::size_t GuestSession::activeResourceCount() const noexcept {
     if (impl_->peerConnection) {
         ++n;
     }
-    if (impl_->videoTrack) {
-        ++n;
+    {
+        std::lock_guard<std::mutex> lock(impl_->videoTrackMutex);
+        if (impl_->videoTrack) {
+            ++n;
+        }
     }
     if (impl_->mediaReceiverInitialized) {
         ++n;

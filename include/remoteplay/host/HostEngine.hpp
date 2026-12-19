@@ -26,6 +26,20 @@ struct HostStartOptions {
     bool allowLoopback{false};
 };
 
+/// Lightweight live snapshot of Host engine runtime status for UI & telemetry display.
+struct HostRuntimeSnapshot {
+    bool running{false};
+    protocol::SessionState sessionState{protocol::SessionState::Idle};
+    std::uint16_t signalingPort{0U};
+    std::string activePairingCode{};
+    std::string activeGuestName{};
+    std::string activeCodecSummary{};
+    std::string lastExplanation{};
+    std::uint64_t framesCaptured{0U};
+    std::uint64_t framesEncoded{0U};
+    std::uint64_t droppedFrames{0U};
+};
+
 /// Isolated Host engine interface owning screen/audio capture, hardware encoding,
 /// input injection, virtual gamepads, and listening network sockets.
 class IHostEngine {
@@ -47,6 +61,14 @@ public:
     [[nodiscard]] virtual protocol::SessionState sessionState() const noexcept {
         return isRunning() ? protocol::SessionState::DiscoveringOrSignaling
                            : protocol::SessionState::Idle;
+    }
+    [[nodiscard]] virtual HostRuntimeSnapshot runtimeSnapshot() const {
+        HostRuntimeSnapshot snap{};
+        snap.running = isRunning();
+        snap.sessionState = sessionState();
+        snap.signalingPort = listeningPort();
+        snap.activePairingCode = std::string(activePairingCode());
+        return snap;
     }
 
 protected:

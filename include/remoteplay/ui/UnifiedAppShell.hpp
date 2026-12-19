@@ -26,6 +26,8 @@ struct UnifiedShellOptions {
 class UnifiedAppShell final {
 public:
     using CommandDrainCallback = std::function<void(const UiCommand&)>;
+    using ExternalEventCallback = std::function<void(const void* sdlEvent)>;
+    using LoopTickCallback = std::function<void()>;
 
     UnifiedAppShell();
     ~UnifiedAppShell();
@@ -38,6 +40,15 @@ public:
     [[nodiscard]] core::Status initialize(const UnifiedShellOptions& options,
                                           std::shared_ptr<UiStateBridge> bridge = nullptr);
 
+    /// Registers a secondary SDL3 event sink (e.g. GuestStreamViewport::handleSdlEvent) so a
+    /// single main-thread SDL_PollEvent pump cleanly dispatches events to both windows by
+    /// windowID without dropping or cross-firing window close/resize/hotkey events.
+    void setExternalEventCallback(ExternalEventCallback callback);
+
+    /// When true, skips idle SDL_WaitEventTimeout sleep and relaxes launcher UI repaints to ~30 Hz
+    /// so an active GuestStreamViewport presents decoded video frames at full monitor refresh rate.
+    void setActiveStreamingMode(bool active) noexcept;
+
     /// Pumps SDL3 + OS tray events, acquires latest wait-free snapshot, invokes `onCommand` for
     /// any queued UI/tray commands, and renders one Direct3D 11 + ImGui frame (skipped with 0%
     /// GPU work while hidden in tray). Returns false when QuitApplication is requested.
@@ -46,6 +57,9 @@ public:
 
     /// Runs the main UI loop until QuitApplication is requested.
     void runLoop(const CommandDrainCallback& onCommand = {});
+
+    /// Runs the main UI loop with an additional per-iteration coordinator tick callback.
+    void runLoop(const CommandDrainCallback& onCommand, const LoopTickCallback& onTick);
 
     void showWindow() noexcept;
     void hideToTray() noexcept;

@@ -1,9 +1,20 @@
 #include "remoteplay/ui/UiStub.hpp"
 
+#include "remoteplay/core/Clock.hpp"
 #include "remoteplay/core/Config.hpp"
 #include "remoteplay/core/Logging.hpp"
 #include "remoteplay/core/Version.hpp"
+#include "remoteplay/guest/GuestSession.hpp"
+#include "remoteplay/network/LanDiscovery.hpp"
+#include "remoteplay/ui/GuestStreamViewport.hpp"
 #include "remoteplay/ui/UnifiedAppShell.hpp"
+
+#include <atomic>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
 
 #ifdef _MSC_VER
 #pragma warning(push, 0)
@@ -19,98 +30,546 @@ namespace remoteplay::ui {
 
 namespace {
 
-[[nodiscard]] UiStateSnapshot buildSnapshot(const session::ApplicationController& controller,
-                                            const core::CliOptions& options,
-                                            const UnifiedAppContext& ctx, std::uint64_t seq,
-                                            std::string_view banner, bool bannerIsError,
-                                            bool minimizeToTray) {
-    UiStateSnapshot snap{};
-    snap.sequence = seq;
-    snap.mode = controller.currentMode();
-    snap.config = controller.appConfig();
-    snap.deviceName = snap.config.deviceName;
-    snap.profileName = options.profile;
-    snap.minimizeToTrayOnClose = minimizeToTray;
-    snap.statusBanner = std::string(banner);
-    snap.statusBannerIsError = bannerIsError;
-
-    if (!ctx.localPublicIdentity.visualFingerprint.empty()) {
-        snap.visualFingerprint = ctx.localPublicIdentity.visualFingerprint;
-        snap.dtlsFingerprintSha256 = ctx.localPublicIdentity.dtlsFingerprintSha256;
-    }
-
-    if (snap.mode == session::AppMode::Host) {
-        snap.sessionState = protocol::SessionState::DiscoveringOrSignaling;
-        snap.hostSignalingPort = snap.config.host.lanDiscoveryPort;
-    } else if (snap.mode == session::AppMode::Guest) {
-        snap.sessionState = protocol::SessionState::DiscoveringOrSignaling;
-    } else {
-        snap.sessionState = protocol::SessionState::Idle;
-    }
-
-    if (ctx.pairingCodeManager) {
-        if (auto active = ctx.pairingCodeManager->activeCodeInfo(); active.has_value()) {
-            snap.activePairingCode = active->code;
-            snap.pairingCreatedAtUs = active->createdAtUs;
-            snap.pairingExpiresAtUs = active->expiresAtUs;
-        }
-    }
-
-    if (ctx.trustedDeviceStore) {
-        for (const auto& rec : ctx.trustedDeviceStore->listAll()) {
-            snap.trustedDevices.push_back(UiTrustedDeviceEntry{
-                .deviceId = rec.deviceId,
-                .deviceName = rec.deviceName,
-                .visualFingerprint = rec.visualFingerprint,
-                .pairedAtUnixSec = rec.pairedAtUnixSec,
-                .lastConnectedUnixSec = rec.lastConnectedUnixSec,
-            });
-        }
-    }
-
-    return snap;
+[[nodiscard]] std::string formatCommitCodecSummary(const protocol::NegotiatedConfigCommit& c) {
+    const auto& vp = c.videoProfile;
+    const char* codecStr = (vp.codec == core::VideoCodec::Av1)
+                               ? "AV1"
+                               : ((vp.codec == core::VideoCodec::Hevc) ? "HEVC" : "H.264");
+    const char* chromaStr =
+        (vp.colorSpace.chroma == core::ChromaSubsampling::Yuv444) ? "4:4:4" : "4:2:0";
+    return std::string(codecStr) + " " + std::to_string(vp.width) + "x" +
+           std::to_string(vp.height) + " " +
+           std::to_string(static_cast<unsigned>(vp.colorSpace.bitDepth)) + "-bit " + chromaStr;
 }
 
-} // namespace
+struct LiveUiCoordinator {
+    session::ApplicationController& controller;
+    const core::CliOptions& options;
+    const UnifiedAppContext& context;
+    UnifiedAppShell& shell;
+    std::shared_ptr<UiStateBridge> bridge;
 
-int runUnifiedApp(session::ApplicationController& controller, const core::CliOptions& options,
-                  const UnifiedAppContext& context) {
-    auto bridge = std::make_shared<UiStateBridge>();
-    UnifiedAppShell shell;
-    UnifiedShellOptions shellOpts{};
-    shellOpts.windowTitle = "RemotePlay - " + controller.appConfig().deviceName;
-    shellOpts.enableSystemTray = true;
-    shellOpts.enableVsync = true;
+    std::uint64_t seq{1U};
+    std::string banner{};
+    bool bannerError{false};
+    bool minimizeToTray{true};
+    ViewportDisplayMode preferredViewportMode{ViewportDisplayMode::BorderlessFullscreen};
 
-    auto initSt = shell.initialize(shellOpts, bridge);
-    if (!initSt.has_value()) {
-        RP_LOG_ERROR(core::LogCategory::Ui, "Failed to initialize UnifiedAppShell: {}",
-                     initSt.error().message);
-        return 1;
+    // Guest-mode live LAN discovery
+    network::LanHostBrowser lanBrowser{};
+    bool lanBrowserActive{false};
+    mutable std::mutex discoveryMutex{};
+    std::vector<network::DiscoveredLanHost> discoveredHosts{};
+    std::atomic<bool> snapshotDirty{true};
+
+    // Async pairing job (off UI thread so TLS 1.3 never stalls ImGui)
+    std::jthread pairWorker{};
+    std::mutex pairResultMutex{};
+    std::optional<std::pair<bool, std::string>> pendingPairResult{};
+    std::atomic<bool> pairingInFlight{false};
+
+    // Active Guest streaming session + native DXGI Flip-Model viewport
+    std::unique_ptr<guest::GuestSession> guestSession{};
+    std::unique_ptr<GuestStreamViewport> viewport{};
+    std::string connectedHostName{};
+    std::string activeGuestCodecSummary{};
+    std::mutex sessionCbMutex{};
+    std::optional<std::string> pendingCodecSummary{};
+    std::optional<std::string> pendingRejectBanner{};
+    std::atomic<bool> disconnectViewportRequested{false};
+
+    // Live FPS calculation for Host / Guest telemetry
+    std::int64_t lastStatsSampleUs{0};
+    std::uint64_t lastHostEncodedFrames{0U};
+    std::uint64_t lastGuestPresentedFrames{0U};
+    std::uint64_t guestPresentedCount{0U};
+    double liveFps{0.0};
+    std::int64_t lastPeriodicPublishUs{0};
+
+    LiveUiCoordinator(session::ApplicationController& ctrl, const core::CliOptions& opts,
+                      const UnifiedAppContext& ctx, UnifiedAppShell& appShell,
+                      std::shared_ptr<UiStateBridge> uiBridge)
+        : controller(ctrl), options(opts), context(ctx), shell(appShell),
+          bridge(std::move(uiBridge)) {
+        lastStatsSampleUs = core::nowUs();
+        lastPeriodicPublishUs = lastStatsSampleUs;
     }
 
-    std::uint64_t seq = 1U;
-    std::string banner{};
-    bool bannerError = false;
-    bool minimizeToTray = true;
+    ~LiveUiCoordinator() {
+        stopGuestStream(false, {});
+        stopLanBrowser();
+        if (pairWorker.joinable()) {
+            pairWorker.join();
+        }
+    }
 
-    auto publish = [&]() {
-        (void)bridge->publishSnapshot(buildSnapshot(controller, options, context, seq++, banner,
-                                                    bannerError, minimizeToTray));
-    };
+    void startLanBrowser() {
+        stopLanBrowser();
+        network::LanBrowserConfig brCfg{};
+        brCfg.localDeviceId = context.localPublicIdentity.deviceId;
+        brCfg.includeSelf = options.allowLoopback;
+        brCfg.enableMdns = true;
+        brCfg.enableUdpBeacon = true;
+        brCfg.udpBeaconPort = controller.appConfig().host.lanDiscoveryPort;
+        brCfg.probeIntervalMs = 500U;
 
-    controller.setModeChangedCallback([&](session::AppMode, session::AppMode) { publish(); });
-    publish();
+        lanBrowser.onHostDiscovered([this](const network::DiscoveredLanHost&) {
+            std::lock_guard<std::mutex> lock(discoveryMutex);
+            discoveredHosts = lanBrowser.discoveredHosts();
+            snapshotDirty.store(true, std::memory_order_release);
+        });
+        lanBrowser.onHostUpdated([this](const network::DiscoveredLanHost&) {
+            std::lock_guard<std::mutex> lock(discoveryMutex);
+            discoveredHosts = lanBrowser.discoveredHosts();
+            snapshotDirty.store(true, std::memory_order_release);
+        });
+        lanBrowser.onHostLost([this](const core::DeviceId&) {
+            std::lock_guard<std::mutex> lock(discoveryMutex);
+            discoveredHosts = lanBrowser.discoveredHosts();
+            snapshotDirty.store(true, std::memory_order_release);
+        });
 
-    shell.runLoop([&](const UiCommand& cmd) {
+        if (auto st = lanBrowser.start(brCfg); st.has_value()) {
+            lanBrowserActive = true;
+        } else {
+            RP_LOG_WARN(core::LogCategory::Network, "Guest LAN discovery start failed: {}",
+                        st.error().message);
+        }
+    }
+
+    void stopLanBrowser() noexcept {
+        if (lanBrowserActive) {
+            lanBrowser.onHostDiscovered(nullptr);
+            lanBrowser.onHostUpdated(nullptr);
+            lanBrowser.onHostLost(nullptr);
+            lanBrowser.stop();
+            lanBrowserActive = false;
+        }
+        std::lock_guard<std::mutex> lock(discoveryMutex);
+        discoveredHosts.clear();
+    }
+
+    void syncDiscoveryForMode(session::AppMode mode) {
+        if (mode == session::AppMode::Guest) {
+            if (!lanBrowserActive) {
+                startLanBrowser();
+            }
+        } else {
+            stopGuestStream(false, {});
+            stopLanBrowser();
+        }
+    }
+
+    void stopGuestStream(bool showBanner, std::string_view reason) noexcept {
+        disconnectViewportRequested.store(false, std::memory_order_release);
+        shell.setActiveStreamingMode(false);
+        shell.setExternalEventCallback(nullptr);
+
+        if (viewport && viewport->isInitialized()) {
+            (void)viewport->notifyDisconnected(reason.empty() ? "Disconnected" : reason);
+        }
+        if (guestSession) {
+            guestSession->stop();
+            guestSession.reset();
+        }
+        if (viewport) {
+            viewport->shutdown();
+            viewport.reset();
+        }
+
+        connectedHostName.clear();
+        activeGuestCodecSummary.clear();
+        guestPresentedCount = 0U;
+        lastGuestPresentedFrames = 0U;
+        liveFps = 0.0;
+
+        if (showBanner && !reason.empty()) {
+            banner = std::string(reason);
+            bannerError = false;
+        }
+        snapshotDirty.store(true, std::memory_order_release);
+    }
+
+    void startAsyncPairing(const UiCommand& cmd) {
+        if (pairingInFlight.load(std::memory_order_acquire)) {
+            banner = "Pairing already in progress...";
+            bannerError = false;
+            return;
+        }
+        if (!context.localDeviceIdentity || !context.localDeviceIdentity->isValid()) {
+            banner = "Local cryptographic DeviceIdentity is unavailable for pairing.";
+            bannerError = true;
+            return;
+        }
+        if (cmd.hostAddress.empty() || cmd.hostPort == 0U || cmd.pairingCode.empty()) {
+            banner = "Pairing requires Host IP, signaling port, and 8-character pairing code.";
+            bannerError = true;
+            return;
+        }
+
+        if (pairWorker.joinable()) {
+            pairWorker.join();
+        }
+
+        std::optional<std::string> expectedTlsFp;
+        if (!cmd.expectedTlsFingerprint.empty()) {
+            expectedTlsFp = cmd.expectedTlsFingerprint;
+        } else {
+            std::lock_guard<std::mutex> lock(discoveryMutex);
+            for (const auto& h : discoveredHosts) {
+                if (h.address == cmd.hostAddress && h.signalingPort == cmd.hostPort &&
+                    !h.tlsFingerprintSha256.empty()) {
+                    expectedTlsFp = h.tlsFingerprintSha256;
+                    break;
+                }
+            }
+        }
+
+        const std::string addr = cmd.hostAddress;
+        const std::uint16_t port = cmd.hostPort;
+        const std::string code = cmd.pairingCode;
+        const std::string guestName = controller.appConfig().deviceName;
+        auto localId = context.localDeviceIdentity;
+        auto savedStore = context.savedHostStore;
+
+        pairingInFlight.store(true, std::memory_order_release);
+        banner = "Pairing with " + addr + ":" + std::to_string(port) + "...";
+        bannerError = false;
+
+        pairWorker = std::jthread([this, addr, port, expectedTlsFp, code, guestName, localId,
+                                   savedStore](std::stop_token) {
+            auto res = guest::GuestSession::pairDirect(addr, port, expectedTlsFp, code, *localId,
+                                                       guestName);
+            std::pair<bool, std::string> outcome;
+            if (res.has_value()) {
+                std::string hostLabel = addr;
+                {
+                    std::lock_guard<std::mutex> lock(discoveryMutex);
+                    for (const auto& h : discoveredHosts) {
+                        if (h.deviceId == res->deviceId) {
+                            hostLabel = h.deviceName;
+                            break;
+                        }
+                    }
+                }
+                if (savedStore) {
+                    security::SavedHostRecord rec{};
+                    rec.deviceId = res->deviceId;
+                    rec.deviceName = hostLabel;
+                    rec.lastAddress = addr;
+                    rec.lastPort = port;
+                    rec.dtlsFingerprintSha256 = res->dtlsFingerprintSha256;
+                    rec.visualFingerprint = res->visualFingerprint;
+                    (void)savedStore->addOrUpdate(rec);
+                }
+                outcome = {true, "Paired with " + hostLabel + " [" + res->visualFingerprint +
+                                     "]! Saved for one-click Connect."};
+            } else {
+                outcome = {false, "Pairing failed: " + res.error().message};
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(pairResultMutex);
+                pendingPairResult = std::move(outcome);
+            }
+            pairingInFlight.store(false, std::memory_order_release);
+            snapshotDirty.store(true, std::memory_order_release);
+        });
+    }
+
+    void startGuestStream(const UiCommand& cmd) {
+        stopGuestStream(false, {});
+
+        std::string hostAddr = cmd.hostAddress;
+        std::uint16_t hostPort = cmd.hostPort;
+        std::optional<std::string> expectedTlsFp;
+        if (!cmd.expectedTlsFingerprint.empty()) {
+            expectedTlsFp = cmd.expectedTlsFingerprint;
+        }
+        std::optional<core::DeviceId> targetHostId;
+        if (!cmd.targetDeviceId.isZero()) {
+            targetHostId = cmd.targetDeviceId;
+        }
+        std::string displayHostName = hostAddr;
+
+        // Resolve missing address/port/fingerprint from live LAN discovery or SavedHostStore.
+        if (targetHostId.has_value()) {
+            {
+                std::lock_guard<std::mutex> lock(discoveryMutex);
+                for (const auto& h : discoveredHosts) {
+                    if (h.deviceId == *targetHostId) {
+                        if (hostAddr.empty()) {
+                            hostAddr = h.address;
+                        }
+                        if (hostPort == 0U) {
+                            hostPort = h.signalingPort;
+                        }
+                        if (!expectedTlsFp.has_value() && !h.tlsFingerprintSha256.empty()) {
+                            expectedTlsFp = h.tlsFingerprintSha256;
+                        }
+                        displayHostName = h.deviceName;
+                        break;
+                    }
+                }
+            }
+            if (context.savedHostStore) {
+                if (auto rec = context.savedHostStore->find(*targetHostId); rec.has_value()) {
+                    if (hostAddr.empty()) {
+                        hostAddr = rec->lastAddress;
+                    }
+                    if (hostPort == 0U) {
+                        hostPort = rec->lastPort;
+                    }
+                    if (!expectedTlsFp.has_value() && !rec->dtlsFingerprintSha256.empty()) {
+                        expectedTlsFp = rec->dtlsFingerprintSha256;
+                    }
+                    if (!rec->deviceName.empty()) {
+                        displayHostName = rec->deviceName;
+                    }
+                }
+            }
+        } else if (!hostAddr.empty()) {
+            std::lock_guard<std::mutex> lock(discoveryMutex);
+            for (const auto& h : discoveredHosts) {
+                if (h.address == hostAddr && (hostPort == 0U || h.signalingPort == hostPort)) {
+                    targetHostId = h.deviceId;
+                    hostPort = h.signalingPort;
+                    if (!expectedTlsFp.has_value() && !h.tlsFingerprintSha256.empty()) {
+                        expectedTlsFp = h.tlsFingerprintSha256;
+                    }
+                    displayHostName = h.deviceName;
+                    break;
+                }
+            }
+        }
+
+        if (hostAddr.empty() || hostPort == 0U) {
+            banner = "Cannot connect: Host IP address and signaling port are required.";
+            bannerError = true;
+            return;
+        }
+
+        guest::ConnectTarget target{};
+        target.hostAddress = hostAddr;
+        target.port = hostPort;
+        target.pairingCode = cmd.pairingCode;
+        target.targetDeviceId = targetHostId;
+        if (auto st = controller.validateConnectTarget(target); !st.has_value()) {
+            banner = st.error().message;
+            bannerError = true;
+            return;
+        }
+        if (controller.currentMode() != session::AppMode::Guest) {
+            if (auto st = controller.switchMode(session::AppMode::Guest); !st.has_value()) {
+                banner = st.error().message;
+                bannerError = true;
+                return;
+            }
+        }
+
+        auto vp = std::make_unique<GuestStreamViewport>();
+        GuestViewportConfig vpCfg{};
+        vpCfg.windowTitle = "RemotePlay Stream - " + displayHostName;
+        vpCfg.width = 1280U;
+        vpCfg.height = 720U;
+        vpCfg.displayMode = preferredViewportMode;
+        vpCfg.allowTearingVrr = controller.appConfig().quality.allowTearingVrr;
+        vpCfg.requireNative1to1 = controller.appConfig().quality.requireNative1to1;
+        vpCfg.enableHdr10 = controller.appConfig().video.colorSpace.hdr.enabled;
+        vpCfg.prefer10BitOutput = (controller.appConfig().video.colorSpace.bitDepth >= 10U);
+        vpCfg.showHudInitially = controller.appConfig().guest.showTelemetryHud;
+
+        vp->setActionCallback([this](ViewportAction action) {
+            if (action == ViewportAction::DisconnectRequested ||
+                action == ViewportAction::WindowClosed) {
+                disconnectViewportRequested.store(true, std::memory_order_release);
+            }
+        });
+
+        if (auto vpSt = vp->initialize(vpCfg); !vpSt.has_value()) {
+            banner = "Failed to open Guest Stream Viewport: " + vpSt.error().message;
+            bannerError = true;
+            return;
+        }
+
+        auto sess = std::make_unique<guest::GuestSession>();
+        guest::GuestSessionConfig gsCfg{};
+        gsCfg.guestDeviceId = context.localPublicIdentity.deviceId;
+        gsCfg.guestDeviceName = controller.appConfig().deviceName;
+        gsCfg.qualityPolicy = controller.appConfig().quality;
+        gsCfg.udpBeaconPort = controller.appConfig().host.lanDiscoveryPort;
+
+        guest::GuestSessionDependencies gsDeps{};
+        gsDeps.guestIdentity = context.localDeviceIdentity;
+        gsDeps.externalGpuDevice = vp->nativeGpuDevice();
+        gsDeps.externalRenderPull = true;
+        if (const auto disp = vp->activeDisplay(); disp.width > 0U && disp.height > 0U) {
+            gsDeps.displayOverride = disp;
+        }
+
+        sess->setConfigCommittedCallback([this](const protocol::NegotiatedConfigCommit& commit) {
+            {
+                std::lock_guard<std::mutex> lock(sessionCbMutex);
+                pendingCodecSummary = formatCommitCodecSummary(commit);
+            }
+            snapshotDirty.store(true, std::memory_order_release);
+        });
+        sess->setNegotiationRejectedCallback([this](std::string_view reason) {
+            {
+                std::lock_guard<std::mutex> lock(sessionCbMutex);
+                pendingRejectBanner = "Negotiation rejected: " + std::string(reason);
+            }
+            disconnectViewportRequested.store(true, std::memory_order_release);
+            snapshotDirty.store(true, std::memory_order_release);
+        });
+
+        auto connSt = sess->connectDirect(gsCfg, hostAddr, hostPort, expectedTlsFp,
+                                          std::move(gsDeps), targetHostId);
+        if (!connSt.has_value()) {
+            sess->stop();
+            vp->shutdown();
+            banner = "Connection failed: " + connSt.error().message;
+            bannerError = true;
+            return;
+        }
+
+        if (targetHostId.has_value() && context.savedHostStore) {
+            context.savedHostStore->updateLastEndpoint(*targetHostId, hostAddr, hostPort);
+        }
+
+        connectedHostName = displayHostName;
+        guestPresentedCount = 0U;
+        lastGuestPresentedFrames = 0U;
+        viewport = std::move(vp);
+        guestSession = std::move(sess);
+
+        shell.setExternalEventCallback([this](const void* sdlEv) {
+            if (viewport && viewport->isInitialized()) {
+                (void)viewport->handleSdlEvent(sdlEv);
+            }
+        });
+        shell.setActiveStreamingMode(true);
+        banner = "Connected to " + connectedHostName + " (" + hostAddr + ":" +
+                 std::to_string(hostPort) + ")";
+        bannerError = false;
+        snapshotDirty.store(true, std::memory_order_release);
+    }
+
+    [[nodiscard]] UiStateSnapshot buildSnapshot() {
+        UiStateSnapshot snap{};
+        snap.sequence = seq++;
+        snap.mode = controller.currentMode();
+        snap.config = controller.appConfig();
+        snap.deviceName = snap.config.deviceName;
+        snap.profileName = options.profile;
+        snap.minimizeToTrayOnClose = minimizeToTray;
+        snap.preferredViewportMode = preferredViewportMode;
+        snap.statusBanner = banner;
+        snap.statusBannerIsError = bannerError;
+
+        if (!context.localPublicIdentity.visualFingerprint.empty()) {
+            snap.visualFingerprint = context.localPublicIdentity.visualFingerprint;
+            snap.dtlsFingerprintSha256 = context.localPublicIdentity.dtlsFingerprintSha256;
+        }
+
+        if (snap.mode == session::AppMode::Host) {
+            const auto hostSnap = controller.hostRuntimeSnapshot();
+            snap.sessionState = hostSnap.sessionState;
+            snap.hostSignalingPort = hostSnap.signalingPort;
+            snap.activeGuestName = hostSnap.activeGuestName;
+            snap.activeCodecSummary = hostSnap.activeCodecSummary;
+            snap.fidelityExplanation = hostSnap.lastExplanation;
+            snap.droppedFrames = hostSnap.droppedFrames;
+            snap.fps = liveFps;
+            snap.killSwitchArmed = (hostSnap.sessionState == protocol::SessionState::Streaming);
+        } else if (snap.mode == session::AppMode::Guest) {
+            if (guestSession) {
+                const auto gsStats = guestSession->stats();
+                snap.sessionState = gsStats.state;
+                snap.connectedHostName = connectedHostName;
+                snap.activeCodecSummary = activeGuestCodecSummary;
+                snap.fidelityExplanation = gsStats.lastExplanation;
+                snap.droppedFrames = gsStats.renderMailboxDrops;
+                snap.fps = liveFps;
+            } else {
+                snap.sessionState = protocol::SessionState::DiscoveringOrSignaling;
+            }
+        } else {
+            snap.sessionState = protocol::SessionState::Idle;
+        }
+
+        if (context.pairingCodeManager) {
+            if (auto active = context.pairingCodeManager->activeCodeInfo(); active.has_value()) {
+                snap.activePairingCode = active->code;
+                snap.pairingCreatedAtUs = active->createdAtUs;
+                snap.pairingExpiresAtUs = active->expiresAtUs;
+            }
+        }
+
+        if (context.trustedDeviceStore) {
+            for (const auto& rec : context.trustedDeviceStore->listAll()) {
+                snap.trustedDevices.push_back(UiTrustedDeviceEntry{
+                    .deviceId = rec.deviceId,
+                    .deviceName = rec.deviceName,
+                    .visualFingerprint = rec.visualFingerprint,
+                    .pairedAtUnixSec = rec.pairedAtUnixSec,
+                    .lastConnectedUnixSec = rec.lastConnectedUnixSec,
+                });
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(discoveryMutex);
+            for (const auto& h : discoveredHosts) {
+                snap.discoveredHosts.push_back(UiDiscoveredHostEntry{
+                    .deviceId = h.deviceId,
+                    .deviceName = h.deviceName,
+                    .address = h.address,
+                    .signalingPort = h.signalingPort,
+                    .capabilityFlags = h.capabilityFlags,
+                    .tlsFingerprintSha256 = h.tlsFingerprintSha256,
+                    .viaMdns = h.viaMdns,
+                });
+            }
+        }
+
+        if (context.savedHostStore) {
+            for (const auto& rec : context.savedHostStore->listAll()) {
+                snap.savedHosts.push_back(UiSavedHostEntry{
+                    .deviceId = rec.deviceId,
+                    .deviceName = rec.deviceName,
+                    .lastAddress = rec.lastAddress,
+                    .lastPort = rec.lastPort,
+                    .visualFingerprint = rec.visualFingerprint,
+                    .tlsFingerprintSha256 = rec.dtlsFingerprintSha256,
+                });
+            }
+        }
+
+        return snap;
+    }
+
+    void publish() {
+        (void)bridge->publishSnapshot(buildSnapshot());
+        snapshotDirty.store(false, std::memory_order_release);
+        lastPeriodicPublishUs = core::nowUs();
+    }
+
+    void handleCommand(const UiCommand& cmd) {
         banner.clear();
         bannerError = false;
 
         switch (cmd.kind) {
         case UiCommandKind::SwitchToHost: {
+            stopGuestStream(false, {});
             if (auto st = controller.switchMode(session::AppMode::Host); !st.has_value()) {
                 banner = st.error().message;
                 bannerError = true;
+            } else {
+                const auto hostSnap = controller.hostRuntimeSnapshot();
+                if (!hostSnap.activePairingCode.empty()) {
+                    controller.registerLocalAdvertisedPairingCode(hostSnap.activePairingCode);
+                }
             }
             break;
         }
@@ -121,12 +580,21 @@ int runUnifiedApp(session::ApplicationController& controller, const core::CliOpt
             }
             break;
         }
-        case UiCommandKind::SwitchToIdle:
-        case UiCommandKind::DisconnectSession: {
+        case UiCommandKind::SwitchToIdle: {
+            stopGuestStream(false, {});
             (void)controller.switchMode(session::AppMode::Idle);
             break;
         }
+        case UiCommandKind::DisconnectSession: {
+            if (guestSession || viewport) {
+                stopGuestStream(true, "Disconnected from Host.");
+            } else {
+                (void)controller.switchMode(session::AppMode::Idle);
+            }
+            break;
+        }
         case UiCommandKind::TriggerEmergencyKillSwitch: {
+            stopGuestStream(false, {});
             if (context.pairingCodeManager) {
                 context.pairingCodeManager->invalidateActiveCode();
             }
@@ -159,22 +627,42 @@ int runUnifiedApp(session::ApplicationController& controller, const core::CliOpt
             }
             break;
         }
+        case UiCommandKind::RefreshLanHosts: {
+            if (controller.currentMode() == session::AppMode::Guest) {
+                if (lanBrowserActive) {
+                    lanBrowser.sendImmediateProbe();
+                } else {
+                    startLanBrowser();
+                }
+                banner = "Refreshed LAN discovery scan.";
+            }
+            break;
+        }
+        case UiCommandKind::ForgetSavedHost: {
+            if (context.savedHostStore) {
+                (void)context.savedHostStore->remove(cmd.targetDeviceId);
+                banner = "Removed Host from Saved Trusted Hosts.";
+            }
+            break;
+        }
+        case UiCommandKind::SetViewportDisplayMode: {
+            preferredViewportMode = cmd.viewportMode;
+            if (viewport && viewport->isInitialized()) {
+                (void)viewport->setDisplayMode(preferredViewportMode);
+            }
+            break;
+        }
+        case UiCommandKind::PairWithHost: {
+            startAsyncPairing(cmd);
+            break;
+        }
         case UiCommandKind::ConnectToHost: {
-            guest::ConnectTarget target{};
-            target.hostAddress = cmd.hostAddress;
-            target.port = cmd.hostPort;
-            target.pairingCode = cmd.pairingCode;
-            if (!cmd.targetDeviceId.isZero()) {
-                target.targetDeviceId = cmd.targetDeviceId;
-            }
-            if (auto st = controller.connectToHost(target); !st.has_value()) {
-                banner = st.error().message;
-                bannerError = true;
-            }
+            startGuestStream(cmd);
             break;
         }
         case UiCommandKind::SaveSettings: {
             minimizeToTray = cmd.minimizeToTrayOnClose;
+            controller.updateAppConfig(cmd.updatedConfig);
             if (!context.configPath.empty()) {
                 if (auto st = core::saveConfigAtomic(context.configPath, cmd.updatedConfig);
                     !st.has_value()) {
@@ -190,8 +678,159 @@ int runUnifiedApp(session::ApplicationController& controller, const core::CliOpt
             break;
         }
         publish();
-    });
+    }
 
+    void tick() {
+        // 1. Drain completed async pairing outcome & thread-safe GuestSession callbacks
+        {
+            std::optional<std::pair<bool, std::string>> done;
+            {
+                std::lock_guard<std::mutex> lock(pairResultMutex);
+                if (pendingPairResult.has_value()) {
+                    done = std::move(pendingPairResult);
+                    pendingPairResult.reset();
+                }
+            }
+            if (done.has_value()) {
+                bannerError = !done->first;
+                banner = std::move(done->second);
+                snapshotDirty.store(true, std::memory_order_release);
+            }
+
+            std::optional<std::string> nextCodec;
+            std::optional<std::string> nextReject;
+            {
+                std::lock_guard<std::mutex> lock(sessionCbMutex);
+                if (pendingCodecSummary.has_value()) {
+                    nextCodec = std::move(pendingCodecSummary);
+                    pendingCodecSummary.reset();
+                }
+                if (pendingRejectBanner.has_value()) {
+                    nextReject = std::move(pendingRejectBanner);
+                    pendingRejectBanner.reset();
+                }
+            }
+            if (nextCodec.has_value()) {
+                activeGuestCodecSummary = std::move(*nextCodec);
+                snapshotDirty.store(true, std::memory_order_release);
+            }
+            if (nextReject.has_value()) {
+                banner = std::move(*nextReject);
+                bannerError = true;
+                snapshotDirty.store(true, std::memory_order_release);
+            }
+        }
+
+        // 2. Drive active GuestStreamViewport presentation directly on the main UI thread
+        if (guestSession && viewport) {
+            const auto gsState = guestSession->state();
+            if (disconnectViewportRequested.load(std::memory_order_acquire) ||
+                gsState == protocol::SessionState::Terminated ||
+                gsState == protocol::SessionState::Reconnecting) {
+                const bool lost = (gsState == protocol::SessionState::Reconnecting ||
+                                   gsState == protocol::SessionState::Terminated);
+                stopGuestStream(true, lost ? "Session ended by Host or connection lost."
+                                           : "Disconnected from Host.");
+            } else {
+                core::GpuVideoFrame decodedFrame{};
+                bool presented = false;
+                if (guestSession->tryAcquireLatestDecodedFrame(decodedFrame)) {
+                    if (viewport->presentFrame(decodedFrame).has_value()) {
+                        ++guestPresentedCount;
+                        presented = true;
+                    }
+                }
+                if (!presented) {
+                    // Brief bounded wait (1 ms) on decode wakeup so CPU stays cool while
+                    // keeping frame presentation latency < 1 ms.
+                    if (guestSession->waitForDecodedFrame(1U) &&
+                        guestSession->tryAcquireLatestDecodedFrame(decodedFrame)) {
+                        if (viewport->presentFrame(decodedFrame).has_value()) {
+                            ++guestPresentedCount;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Periodic telemetry & HUD update (~250 ms)
+        const std::int64_t nowUs = core::nowUs();
+        const std::int64_t elapsedUs = nowUs - lastStatsSampleUs;
+        if (elapsedUs >= 250'000LL) {
+            const double sec = static_cast<double>(elapsedUs) / 1'000'000.0;
+            if (controller.currentMode() == session::AppMode::Host) {
+                const auto hostSnap = controller.hostRuntimeSnapshot();
+                const std::uint64_t delta = (hostSnap.framesEncoded >= lastHostEncodedFrames)
+                                                ? (hostSnap.framesEncoded - lastHostEncodedFrames)
+                                                : 0U;
+                lastHostEncodedFrames = hostSnap.framesEncoded;
+                liveFps = static_cast<double>(delta) / sec;
+                snapshotDirty.store(true, std::memory_order_release);
+            } else if (guestSession && viewport) {
+                const std::uint64_t delta = (guestPresentedCount >= lastGuestPresentedFrames)
+                                                ? (guestPresentedCount - lastGuestPresentedFrames)
+                                                : 0U;
+                lastGuestPresentedFrames = guestPresentedCount;
+                liveFps = static_cast<double>(delta) / sec;
+
+                GuestViewportHudInfo hud{};
+                hud.hostName = connectedHostName;
+                hud.codecSummary = activeGuestCodecSummary;
+                hud.fps = liveFps;
+                hud.connected = true;
+                hud.viewScreenGranted = true;
+                viewport->setHudInfo(hud);
+                snapshotDirty.store(true, std::memory_order_release);
+            } else {
+                liveFps = 0.0;
+            }
+            lastStatsSampleUs = nowUs;
+        }
+
+        if (snapshotDirty.load(std::memory_order_acquire) ||
+            (nowUs - lastPeriodicPublishUs) >= 500'000LL) {
+            publish();
+        }
+    }
+};
+
+} // namespace
+
+int runUnifiedApp(session::ApplicationController& controller, const core::CliOptions& options,
+                  const UnifiedAppContext& context) {
+    auto bridge = std::make_shared<UiStateBridge>();
+    UnifiedAppShell shell;
+    UnifiedShellOptions shellOpts{};
+    shellOpts.windowTitle = "RemotePlay - " + controller.appConfig().deviceName;
+    shellOpts.enableSystemTray = true;
+    shellOpts.enableVsync = true;
+
+    auto initSt = shell.initialize(shellOpts, bridge);
+    if (!initSt.has_value()) {
+        RP_LOG_ERROR(core::LogCategory::Ui, "Failed to initialize UnifiedAppShell: {}",
+                     initSt.error().message);
+        return 1;
+    }
+
+    LiveUiCoordinator coordinator(controller, options, context, shell, bridge);
+    controller.setModeChangedCallback([&coordinator](session::AppMode, session::AppMode newMode) {
+        coordinator.syncDiscoveryForMode(newMode);
+        coordinator.snapshotDirty.store(true, std::memory_order_release);
+    });
+    coordinator.syncDiscoveryForMode(controller.currentMode());
+    if (controller.currentMode() == session::AppMode::Host) {
+        const auto hostSnap = controller.hostRuntimeSnapshot();
+        if (!hostSnap.activePairingCode.empty()) {
+            controller.registerLocalAdvertisedPairingCode(hostSnap.activePairingCode);
+        }
+    }
+    coordinator.publish();
+
+    shell.runLoop([&coordinator](const UiCommand& cmd) { coordinator.handleCommand(cmd); },
+                  [&coordinator]() { coordinator.tick(); });
+
+    coordinator.stopGuestStream(false, {});
+    coordinator.stopLanBrowser();
     shell.shutdown();
     return 0;
 }

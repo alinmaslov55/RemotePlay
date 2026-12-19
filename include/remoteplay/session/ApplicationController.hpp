@@ -75,6 +75,8 @@ public:
     [[nodiscard]] std::size_t activeGuestResources() const noexcept;
     [[nodiscard]] bool allowLoopback() const noexcept;
     [[nodiscard]] const core::AppConfig& appConfig() const noexcept;
+    void updateAppConfig(core::AppConfig newConfig);
+    [[nodiscard]] host::HostRuntimeSnapshot hostRuntimeSnapshot() const;
 
 private:
     [[nodiscard]] core::Status switchModeLocked(AppMode targetMode);

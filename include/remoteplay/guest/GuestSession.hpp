@@ -35,6 +35,12 @@ struct GuestSessionDependencies {
     protocol::AudioCapabilityWire audioCapabilities{};
     /// Optional persistent Guest DeviceIdentity (enables pinned DTLS & trusted reconnect).
     std::shared_ptr<security::DeviceIdentity> guestIdentity{};
+    /// Optional non-owning shared GPU device (e.g. GuestStreamViewport::nativeGpuDevice())
+    /// for zero-copy decode -> external render on the same ID3D11Device.
+    core::NativeGpuDeviceHandle externalGpuDevice{};
+    /// When true, GuestSession publishes decoded frames into its TripleBufferMailbox without
+    /// spawning an internal render thread; the UI thread pulls via tryAcquireLatestDecodedFrame().
+    bool externalRenderPull{false};
 };
 
 /// Configuration for a single Guest streaming session lifecycle.
@@ -49,7 +55,7 @@ struct GuestSessionConfig {
     std::uint32_t handshakeTimeoutMs{2000U};
     bool enableHeartbeatMonitor{true};
     std::uint32_t heartbeatDeadTimeoutMs{1500U};
-    std::size_t maxEncodedFrameBytes{1U * 1024U * 1024U}; ///< Pre-allocated ring buffer size
+    std::size_t maxEncodedFrameBytes{8U * 1024U * 1024U}; ///< Supports multi-MiB 4K lossless IDRs
 };
 
 struct GuestSessionStats {
@@ -114,6 +120,13 @@ public:
 
     /// Requests an immediate IDR keyframe from the Host over `control`.
     [[nodiscard]] core::Status requestKeyframe();
+
+    /// Wait-free Latest-Frame-Wins pull of the newest decoded GPU frame (for externalRenderPull
+    /// mode when GuestStreamViewport owns DXGI Flip-Model presentation on the main UI thread).
+    [[nodiscard]] bool tryAcquireLatestDecodedFrame(core::GpuVideoFrame& out) noexcept;
+
+    /// Waits up to `timeoutMs` for a new decoded GPU frame to arrive in the render mailbox.
+    [[nodiscard]] bool waitForDecodedFrame(std::uint32_t timeoutMs) noexcept;
 
     /// Gracefully notifies Host, stops all worker threads, releases GPU & network resources
     /// in strict reverse order, and transitions to Terminated.

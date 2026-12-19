@@ -628,7 +628,10 @@ TEST(RtpMediaTransportTest, EncryptedSrtpThroughput_500Mbps_And_LivePeerConnecti
     // -----------------------------------------------------------------------
     // Phase A: Real libsrtp[openssl] AES-256-GCM + MediaTransportSender/Receiver >= 500 Mbps gate
     // -----------------------------------------------------------------------
-    ASSERT_EQ(srtp_init(), srtp_err_status_ok);
+    // Guard global libsrtp initialization: libdatachannel may have already called srtp_init()
+    // when PeerConnectionTest ran earlier in the same process.
+    const srtp_err_status_t srtpInitSt = srtp_init();
+    ASSERT_TRUE(srtpInitSt == srtp_err_status_ok || srtpInitSt == srtp_err_status_bad_param);
 
     // 32-byte AES-256 key + 12-byte GCM salt = 44 bytes (RFC 7714)
     std::array<std::uint8_t, 44> masterKey{};

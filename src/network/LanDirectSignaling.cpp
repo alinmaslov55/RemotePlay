@@ -17,6 +17,7 @@
 #include <mutex>
 #include <stop_token>
 #include <thread>
+#include <vector>
 
 #ifdef _MSC_VER
 #pragma warning(push, 0)
@@ -514,6 +515,7 @@ struct LanDirectSignalingServer::Impl {
 #endif
     LanSignalingServerConfig config{};
     OfferHandler handler{};
+    std::mutex offerHandlerMutex{};
     mutable std::mutex pairingMutex{};
     PairingHandler pairingHandler{};
     SSL_CTX* sslCtx{nullptr};
@@ -521,13 +523,66 @@ struct LanDirectSignalingServer::Impl {
     std::uint16_t boundPort{0U};
     std::string tlsFingerprint{};
     std::atomic<bool> running{false};
+    std::atomic<bool> shuttingDown{false};
     std::jthread acceptThread{};
+
+    static constexpr std::uint32_t kMaxConcurrentClients = 8U;
+    std::mutex clientWorkersMutex{};
+    std::condition_variable clientWorkersCv{};
+    std::uint32_t activeClientWorkers{0U};
+    std::vector<NativeSocket> activeClientSockets{};
+
+    [[nodiscard]] bool waitReadableOrShutdown(NativeSocket sock,
+                                              std::uint32_t timeoutMs) const noexcept {
+        const std::int64_t deadlineUs =
+            core::nowUs() + static_cast<std::int64_t>(timeoutMs) * 1000LL;
+        while (!shuttingDown.load(std::memory_order_acquire)) {
+            const std::int64_t remainingUs = deadlineUs - core::nowUs();
+            if (remainingUs <= 0) {
+                return false;
+            }
+            const std::int64_t sliceUs = std::min<std::int64_t>(remainingUs, 40'000LL);
+            fd_set readSet;
+            FD_ZERO(&readSet);
+            FD_SET(sock, &readSet);
+            timeval tv{};
+            tv.tv_sec = static_cast<long>(sliceUs / 1'000'000LL);
+            tv.tv_usec = static_cast<long>(sliceUs % 1'000'000LL);
+#ifdef _WIN32
+            const int rc = select(0, &readSet, nullptr, nullptr, &tv);
+#else
+            const int rc = select(sock + 1, &readSet, nullptr, nullptr, &tv);
+#endif
+            if (rc > 0 && FD_ISSET(sock, &readSet)) {
+                return true;
+            }
+            if (rc < 0) {
+                return false;
+            }
+        }
+        return false;
+    }
 
     void handleClient(NativeSocket clientSock) {
         configureTcpSocketTimeouts(clientSock, config.handshakeTimeoutMs);
 
+        // Wait for ClientHello bytes in 40 ms slices so server.stop() exits immediately even if
+        // stalled Slowloris TCP clients hold open idle sockets without starting TLS.
+        if (!waitReadableOrShutdown(clientSock, config.handshakeTimeoutMs)) {
+            {
+                std::lock_guard<std::mutex> lock(clientWorkersMutex);
+                std::erase(activeClientSockets, clientSock);
+            }
+            closeTcpSocket(clientSock);
+            return;
+        }
+
         SSL* ssl = SSL_new(sslCtx);
         if (ssl == nullptr) {
+            {
+                std::lock_guard<std::mutex> lock(clientWorkersMutex);
+                std::erase(activeClientSockets, clientSock);
+            }
             closeTcpSocket(clientSock);
             return;
         }
@@ -535,7 +590,9 @@ struct LanDirectSignalingServer::Impl {
 
         if (SSL_accept(ssl) == 1) {
             std::string reqPayload;
-            if (readFramedPayload(ssl, reqPayload)) {
+            if (!shuttingDown.load(std::memory_order_acquire) &&
+                waitReadableOrShutdown(clientSock, config.handshakeTimeoutMs) &&
+                readFramedPayload(ssl, reqPayload)) {
                 std::string msgType;
                 nlohmann::json parsedRoot;
                 try {
@@ -587,6 +644,7 @@ struct LanDirectSignalingServer::Impl {
                         ans.accepted = false;
                         ans.rejectReason = "SelfLoopBlocked: Guest DeviceId matches Host DeviceId";
                     } else if (handler) {
+                        std::lock_guard<std::mutex> offerLock(offerHandlerMutex);
                         ans = handler(offer);
                         if (ans.hostDeviceId.isZero()) {
                             ans.hostDeviceId = config.hostDeviceId;
@@ -607,6 +665,10 @@ struct LanDirectSignalingServer::Impl {
         }
 
         SSL_free(ssl);
+        {
+            std::lock_guard<std::mutex> lock(clientWorkersMutex);
+            std::erase(activeClientSockets, clientSock);
+        }
         closeTcpSocket(clientSock);
     }
 
@@ -635,16 +697,62 @@ struct LanDirectSignalingServer::Impl {
             if (clientSock == kInvalidSocket) {
                 continue;
             }
-            handleClient(clientSock);
+
+            // Dispatch onto bounded concurrent worker thread so a stalled Slowloris TCP client
+            // never head-of-line blocks legitimate LAN pairing or signaling handshakes.
+            {
+                std::lock_guard<std::mutex> lock(clientWorkersMutex);
+                if (shuttingDown.load(std::memory_order_acquire) ||
+                    activeClientWorkers >= kMaxConcurrentClients) {
+                    closeTcpSocket(clientSock);
+                    continue;
+                }
+                ++activeClientWorkers;
+                activeClientSockets.push_back(clientSock);
+            }
+
+            std::thread([this, clientSock]() {
+                handleClient(clientSock);
+                {
+                    std::lock_guard<std::mutex> lock(clientWorkersMutex);
+                    if (activeClientWorkers > 0U) {
+                        --activeClientWorkers;
+                    }
+                }
+                clientWorkersCv.notify_all();
+            }).detach();
         }
     }
 
     void cleanup() noexcept {
+        shuttingDown.store(true, std::memory_order_release);
         if (acceptThread.joinable()) {
             acceptThread.request_stop();
             acceptThread.join();
         }
         closeTcpSocket(listenSock);
+
+        // Abort any blocked client sockets immediately so stop() returns promptly even under
+        // stalled Slowloris connections, then wait until all client workers exit before freeing
+        // SSL_CTX.
+        {
+            std::lock_guard<std::mutex> lock(clientWorkersMutex);
+            for (NativeSocket s : activeClientSockets) {
+                if (s != kInvalidSocket) {
+#ifdef _WIN32
+                    shutdown(s, SD_BOTH);
+#else
+                    shutdown(s, SHUT_RDWR);
+#endif
+                }
+            }
+        }
+        {
+            std::unique_lock<std::mutex> lock(clientWorkersMutex);
+            clientWorkersCv.wait(lock, [this]() { return activeClientWorkers == 0U; });
+            activeClientSockets.clear();
+        }
+
         if (sslCtx != nullptr) {
             SSL_CTX_free(sslCtx);
             sslCtx = nullptr;
@@ -652,6 +760,7 @@ struct LanDirectSignalingServer::Impl {
         boundPort = 0U;
         tlsFingerprint.clear();
         running.store(false, std::memory_order_release);
+        shuttingDown.store(false, std::memory_order_release);
     }
 };
 

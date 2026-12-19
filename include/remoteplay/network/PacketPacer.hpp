@@ -18,8 +18,8 @@ struct PacketPacerConfig {
     bool enabled{true};
     double burstSpreadFraction{0.55}; ///< Clamped to [0.50, 0.65] of frame interval
     std::uint32_t defaultFrameIntervalUs{16667U};
-    std::uint32_t spinTailUs{120U};    ///< Final QPC spin precision window after high-res timer
-    std::uint32_t maxBatchPerWake{8U}; ///< Max video packets dispatched per pacing tick
+    std::uint32_t spinTailUs{120U};     ///< Final QPC spin precision window after high-res timer
+    std::uint32_t maxBatchPerWake{64U}; ///< Max video packets dispatched per pacing tick
 };
 
 struct PacerStats {

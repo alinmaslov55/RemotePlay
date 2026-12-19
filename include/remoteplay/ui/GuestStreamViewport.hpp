@@ -153,9 +153,14 @@ public:
     /// Pumps SDL3 window, focus, resize, and hotkey events. Returns false when window closed.
     [[nodiscard]] bool pumpEvents();
 
+    /// Processes a single SDL_Event forwarded by an external unified SDL event pump (filters by
+    /// this viewport's SDL_WindowID so launcher events are ignored). Returns false if closed.
+    [[nodiscard]] bool handleSdlEvent(const void* sdlEvent);
+
     void shutdown() noexcept;
 
     [[nodiscard]] bool isInitialized() const noexcept;
+    [[nodiscard]] std::uint32_t windowId() const noexcept;
     [[nodiscard]] ViewportDisplayMode displayMode() const noexcept;
     [[nodiscard]] bool isCursorLocked() const noexcept;
     [[nodiscard]] bool isHudVisible() const noexcept;
@@ -163,6 +168,7 @@ public:
     [[nodiscard]] bool isZeroCopyFlipModel() const noexcept;
     [[nodiscard]] media::RendererStats rendererStats() const noexcept;
     [[nodiscard]] core::NativeGpuDeviceHandle nativeGpuDevice() const noexcept;
+    [[nodiscard]] media::DisplayOutputInfo activeDisplay() const noexcept;
     [[nodiscard]] core::NativeWindowHandle nativeWindowHandle() const noexcept;
 
 private:

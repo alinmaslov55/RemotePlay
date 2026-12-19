@@ -17,7 +17,7 @@ namespace {
 
 constexpr std::size_t kHistoryCapacity = 4096U;
 constexpr std::size_t kHistoryMask = kHistoryCapacity - 1U;
-constexpr std::size_t kActiveFrameSlots = 8U;
+constexpr std::size_t kActiveFrameSlots = 3U;
 
 [[nodiscard]] bool isSeqNewer(std::uint16_t a, std::uint16_t b) noexcept {
     return static_cast<std::int16_t>(a - b) > 0;
@@ -242,6 +242,13 @@ core::Status MediaTransportSender::sendVideoFrame(const core::EncodedVideoPacket
         const auto plan =
             protocol::computeAdaptiveFecPlan(k, observedLoss, frame.isIdr, impl_->config.fec);
         totalPacketsInFrame += static_cast<std::uint32_t>(plan.dataShards) + plan.parityShards;
+    }
+
+    // Pre-flight pool headroom check: never enqueue a truncated partial frame into the pacer
+    // when an earlier multi-MiB lossless burst is still draining.
+    if (impl_->pool->availableBlocks() < totalPacketsInFrame) {
+        return core::makeError(core::ErrorCode::OutOfMemory,
+                               "MediaTransportSender packet pool busy (backpressure drop)");
     }
 
     std::uint32_t packetIndexInFrame = 0U;
@@ -642,6 +649,7 @@ struct MediaTransportReceiver::Impl {
         std::uint16_t completedBlocks{0};
         std::uint32_t rtpTimestamp{0};
         std::int64_t firstPacketArrivalUs{0};
+        std::int64_t lastPacketArrivalUs{0};
         std::size_t maxShardStride{protocol::kMaxShardPayloadBytes};
 
         std::vector<BlockState> blocks{};
@@ -665,6 +673,7 @@ struct MediaTransportReceiver::Impl {
             completedBlocks = 0U;
             rtpTimestamp = ts;
             firstPacketArrivalUs = nowUs;
+            lastPacketArrivalUs = nowUs;
             for (std::uint16_t b = 0U; b < numBlocks && b < blocks.size(); ++b) {
                 blocks[b] = {};
             }
@@ -683,6 +692,7 @@ struct MediaTransportReceiver::Impl {
         }
     };
 
+    std::mutex rxMutex{};
     MediaTransportReceiverConfig config{};
     VideoFrameCallback onVideoFrame{};
     AudioFrameCallback onAudioFrame{};
@@ -921,25 +931,37 @@ core::Status MediaTransportReceiver::initialize(const MediaTransportReceiverConf
     impl_->windowStartUs = core::nowUs();
 
     // Pre-allocate all frame reassembly slabs once at initialization -> 0 steady-state heap allocs!
+    // Sender defaults to K=32 data shards/block (AdaptiveFecConfig::maxDataShardsPerBlock), so
+    // size block capacity against 32-shard blocks to guarantee any frame <= maxFrameBytes fits.
     const std::size_t maxK = protocol::kMaxFecDataShards;
     const std::size_t maxM = protocol::kMaxFecParityShards;
-    const std::size_t blocksPerSlot = std::max<std::size_t>(1U, config.maxBlocksPerFrame);
+    constexpr std::size_t kDefaultSenderBlockK = 32U;
+    const std::size_t bytesPerDefaultBlock =
+        std::max<std::size_t>(1U, kDefaultSenderBlockK * impl_->maxShardPayload);
+    const std::size_t minBlocksForMaxFrame =
+        ((config.maxFrameBytes + bytesPerDefaultBlock - 1U) / bytesPerDefaultBlock) + 2U;
+    const std::size_t blocksPerSlot = std::max<std::size_t>(
+        minBlocksForMaxFrame, std::max<std::size_t>(1U, config.maxBlocksPerFrame));
+    impl_->config.maxBlocksPerFrame = static_cast<std::uint32_t>(blocksPerSlot);
     const std::size_t dataSlabBytes = blocksPerSlot * maxK * impl_->maxShardPayload;
     const std::size_t paritySlabBytes = blocksPerSlot * maxM * impl_->maxShardPayload;
     const std::size_t linearBytes = std::max(config.maxFrameBytes, dataSlabBytes);
 
-    for (auto& slot : impl_->slots) {
-        slot.active = false;
-        slot.maxShardStride = impl_->maxShardPayload;
-        slot.maxKPerBlock = static_cast<std::uint32_t>(maxK);
-        slot.maxMPerBlock = static_cast<std::uint32_t>(maxM);
-        slot.blocks.assign(blocksPerSlot, {});
-        slot.dataSlab.resize(dataSlabBytes);
-        slot.paritySlab.resize(paritySlabBytes);
-        slot.linearOut.resize(linearBytes);
-    }
+    {
+        std::lock_guard<std::mutex> lock(impl_->rxMutex);
+        for (auto& slot : impl_->slots) {
+            slot.active = false;
+            slot.maxShardStride = impl_->maxShardPayload;
+            slot.maxKPerBlock = static_cast<std::uint32_t>(maxK);
+            slot.maxMPerBlock = static_cast<std::uint32_t>(maxM);
+            slot.blocks.assign(blocksPerSlot, {});
+            slot.dataSlab.resize(dataSlabBytes);
+            slot.paritySlab.resize(paritySlabBytes);
+            slot.linearOut.resize(linearBytes);
+        }
 
-    impl_->initialized.store(true, std::memory_order_release);
+        impl_->initialized.store(true, std::memory_order_release);
+    }
     return {};
 }
 
@@ -947,6 +969,7 @@ void MediaTransportReceiver::shutdown() noexcept {
     if (!impl_) {
         return;
     }
+    std::lock_guard<std::mutex> lock(impl_->rxMutex);
     impl_->initialized.store(false, std::memory_order_release);
     for (auto& slot : impl_->slots) {
         slot.active = false;
@@ -962,6 +985,10 @@ void MediaTransportReceiver::shutdown() noexcept {
 
 void MediaTransportReceiver::onIncomingPacket(std::span<const std::byte> rtpPacket) {
     if (!impl_ || !impl_->initialized.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(impl_->rxMutex);
+    if (!impl_->initialized.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -1039,6 +1066,7 @@ void MediaTransportReceiver::onIncomingPacket(std::span<const std::byte> rtpPack
     if (slot == nullptr || slot->delivered) {
         return;
     }
+    slot->lastPacketArrivalUs = tStartUs;
 
     auto& blk = slot->blocks[sub.fecBlockId];
     if (blk.complete) {
@@ -1121,11 +1149,19 @@ void MediaTransportReceiver::pollTimeouts(std::int64_t nowUs) {
     if (!impl_ || !impl_->initialized.load(std::memory_order_acquire)) {
         return;
     }
+    std::lock_guard<std::mutex> lock(impl_->rxMutex);
+    if (!impl_->initialized.load(std::memory_order_acquire)) {
+        return;
+    }
+    const std::int64_t maxActiveSpanUs =
+        std::max<std::int64_t>(impl_->config.frameTimeoutUs * 6LL, 150'000LL);
     for (auto& slot : impl_->slots) {
         if (!slot.active || slot.delivered) {
             continue;
         }
-        if ((nowUs - slot.firstPacketArrivalUs) >= impl_->config.frameTimeoutUs) {
+        const bool stalled = (nowUs - slot.lastPacketArrivalUs) >= impl_->config.frameTimeoutUs;
+        const bool exceededMaxSpan = (nowUs - slot.firstPacketArrivalUs) >= maxActiveSpanUs;
+        if (stalled || exceededMaxSpan) {
             if (!slot.isAudio) {
                 impl_->framesUnrecoverable.fetch_add(1U, std::memory_order_relaxed);
                 impl_->emitRpiOrPli(slot, nowUs);

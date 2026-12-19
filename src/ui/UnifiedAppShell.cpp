@@ -68,6 +68,9 @@ struct UnifiedAppShell::Impl {
     bool quitRequested{false};
     bool settingsDrawerOpen{false};
     bool initialized{false};
+    bool activeStreamingMode{false};
+    std::int64_t lastLauncherRenderUs{0};
+    ExternalEventCallback externalEventCb{};
 
 #ifdef _WIN32
     Microsoft::WRL::ComPtr<ID3D11Device> d3dDevice{};
@@ -629,7 +632,7 @@ struct UnifiedAppShell::Impl {
             ImGui::TableSetupColumn("Host Name");
             ImGui::TableSetupColumn("Address");
             ImGui::TableSetupColumn("Capabilities");
-            ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 100.0F);
+            ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 155.0F);
             ImGui::TableHeadersRow();
 
             for (std::size_t i = 0U; i < snapshot.discoveredHosts.size(); ++i) {
@@ -655,6 +658,23 @@ struct UnifiedAppShell::Impl {
                 ImGui::TextUnformatted(capsStr.c_str());
                 ImGui::TableNextColumn();
                 ImGui::PushID(static_cast<int>(i));
+                if (ImGui::SmallButton("Pair")) {
+                    std::snprintf(hostAddrInput.data(), hostAddrInput.size(), "%s",
+                                  h.address.c_str());
+                    std::snprintf(hostPortInput.data(), hostPortInput.size(), "%u",
+                                  static_cast<unsigned>(h.signalingPort));
+                    if (pairingCodeInput[0] != '\0') {
+                        UiCommand cmd{};
+                        cmd.kind = UiCommandKind::PairWithHost;
+                        cmd.targetDeviceId = h.deviceId;
+                        cmd.hostAddress = h.address;
+                        cmd.hostPort = h.signalingPort;
+                        cmd.pairingCode = pairingCodeInput.data();
+                        cmd.expectedTlsFingerprint = h.tlsFingerprintSha256;
+                        pushCommand(std::move(cmd));
+                    }
+                }
+                ImGui::SameLine(0.0F, 6.0F);
                 if (ImGui::SmallButton("Connect")) {
                     UiCommand cmd{};
                     cmd.kind = UiCommandKind::ConnectToHost;
@@ -946,6 +966,18 @@ core::Status UnifiedAppShell::initialize(const UnifiedShellOptions& options,
     return {};
 }
 
+void UnifiedAppShell::setExternalEventCallback(ExternalEventCallback callback) {
+    if (impl_) {
+        impl_->externalEventCb = std::move(callback);
+    }
+}
+
+void UnifiedAppShell::setActiveStreamingMode(bool active) noexcept {
+    if (impl_) {
+        impl_->activeStreamingMode = active;
+    }
+}
+
 bool UnifiedAppShell::stepFrame(const CommandDrainCallback& onCommand,
                                 std::uint32_t waitTimeoutMs) {
     if (!impl_->initialized || impl_->quitRequested) {
@@ -957,51 +989,74 @@ bool UnifiedAppShell::stepFrame(const CommandDrainCallback& onCommand,
         impl_->tray->pumpEvents();
     }
 
-    // 2. Pump SDL3 events (bounded wait when idle so CPU stays low)
+    // 2. Pump SDL3 events (bounded wait when idle so CPU stays low; non-blocking while streaming)
+    const SDL_WindowID shellWinId =
+        (impl_->window != nullptr) ? SDL_GetWindowID(impl_->window) : 0U;
+
+    auto extractEventWindowId = [](const SDL_Event& e) noexcept -> SDL_WindowID {
+        if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST) {
+            return e.window.windowID;
+        }
+        switch (e.type) {
+        case SDL_EVENT_KEY_DOWN:
+        case SDL_EVENT_KEY_UP:
+            return e.key.windowID;
+        case SDL_EVENT_TEXT_INPUT:
+        case SDL_EVENT_TEXT_EDITING:
+            return e.text.windowID;
+        case SDL_EVENT_MOUSE_MOTION:
+            return e.motion.windowID;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            return e.button.windowID;
+        case SDL_EVENT_MOUSE_WHEEL:
+            return e.wheel.windowID;
+        default:
+            return 0U;
+        }
+    };
+
+    auto handleEv = [&](const SDL_Event& e) {
+        if (e.type == SDL_EVENT_QUIT) {
+            impl_->quitRequested = true;
+            return;
+        }
+
+        const SDL_WindowID evWinId = extractEventWindowId(e);
+        const bool isOtherWindow = (shellWinId != 0U && evWinId != 0U && evWinId != shellWinId);
+        if (isOtherWindow) {
+            if (impl_->externalEventCb) {
+                impl_->externalEventCb(&e);
+            }
+            return;
+        }
+
+        if (impl_->imguiContext != nullptr) {
+            ImGui::SetCurrentContext(impl_->imguiContext);
+            ImGui_ImplSDL3_ProcessEvent(&e);
+        }
+        if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+            if (impl_->snapshot.minimizeToTrayOnClose &&
+                impl_->snapshot.mode == session::AppMode::Host && isTrayActive()) {
+                hideToTray();
+            } else {
+                impl_->quitRequested = true;
+            }
+        } else if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+            impl_->pendingResizeW = static_cast<std::uint32_t>(std::max(1, e.window.data1));
+            impl_->pendingResizeH = static_cast<std::uint32_t>(std::max(1, e.window.data2));
+        }
+    };
+
     SDL_Event ev{};
     if (waitTimeoutMs > 0U && SDL_WaitEventTimeout(&ev, static_cast<int>(waitTimeoutMs))) {
-        auto handleEv = [&](const SDL_Event& e) {
-            if (impl_->imguiContext != nullptr) {
-                ImGui::SetCurrentContext(impl_->imguiContext);
-                ImGui_ImplSDL3_ProcessEvent(&e);
-            }
-            if (e.type == SDL_EVENT_QUIT) {
-                impl_->quitRequested = true;
-            } else if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
-                if (impl_->snapshot.minimizeToTrayOnClose &&
-                    impl_->snapshot.mode == session::AppMode::Host && isTrayActive()) {
-                    hideToTray();
-                } else {
-                    impl_->quitRequested = true;
-                }
-            } else if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
-                impl_->pendingResizeW = static_cast<std::uint32_t>(std::max(1, e.window.data1));
-                impl_->pendingResizeH = static_cast<std::uint32_t>(std::max(1, e.window.data2));
-            }
-        };
         handleEv(ev);
         while (SDL_PollEvent(&ev)) {
             handleEv(ev);
         }
     } else {
         while (SDL_PollEvent(&ev)) {
-            if (impl_->imguiContext != nullptr) {
-                ImGui::SetCurrentContext(impl_->imguiContext);
-                ImGui_ImplSDL3_ProcessEvent(&ev);
-            }
-            if (ev.type == SDL_EVENT_QUIT) {
-                impl_->quitRequested = true;
-            } else if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
-                if (impl_->snapshot.minimizeToTrayOnClose &&
-                    impl_->snapshot.mode == session::AppMode::Host && isTrayActive()) {
-                    hideToTray();
-                } else {
-                    impl_->quitRequested = true;
-                }
-            } else if (ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
-                impl_->pendingResizeW = static_cast<std::uint32_t>(std::max(1, ev.window.data1));
-                impl_->pendingResizeH = static_cast<std::uint32_t>(std::max(1, ev.window.data2));
-            }
+            handleEv(ev);
         }
     }
 
@@ -1036,15 +1091,30 @@ bool UnifiedAppShell::stepFrame(const CommandDrainCallback& onCommand,
         return false;
     }
 
-    // 5. Render Direct3D 11 + Dear ImGui frame ONLY when visible (0% GPU cost when hidden in tray)
+    // 5. Render Direct3D 11 + Dear ImGui frame ONLY when visible (0% GPU cost when hidden in tray).
+    // While streaming video in a Guest viewport, throttle launcher repaints to ~30 Hz so DXGI
+    // presentation on the video viewport gets full priority.
     if (impl_->windowVisible) {
-        impl_->renderUiFrame();
+        const std::int64_t nowUs = core::nowUs();
+        if (!impl_->activeStreamingMode || (nowUs - impl_->lastLauncherRenderUs) >= 33'000LL) {
+            impl_->renderUiFrame();
+            impl_->lastLauncherRenderUs = nowUs;
+        }
     }
     return true;
 }
 
 void UnifiedAppShell::runLoop(const CommandDrainCallback& onCommand) {
-    while (stepFrame(onCommand, impl_->windowVisible ? 16U : 50U)) {
+    runLoop(onCommand, {});
+}
+
+void UnifiedAppShell::runLoop(const CommandDrainCallback& onCommand,
+                              const LoopTickCallback& onTick) {
+    while (stepFrame(onCommand,
+                     impl_->activeStreamingMode ? 0U : (impl_->windowVisible ? 16U : 50U))) {
+        if (onTick) {
+            onTick();
+        }
     }
 }
 

@@ -50,6 +50,14 @@ public:
     /// (e.g., a discrete dGPU without an attached monitor on hybrid laptops).
     [[nodiscard]] virtual core::Status initializeForAdapter(std::uint32_t adapterIndex) = 0;
 
+    /// Initializes the highest-capability hardware decode/render GPU adapter (preferring a
+    /// discrete NVIDIA GPU with 4:4:4/lossless NVDEC on hybrid Optimus laptops) while retaining
+    /// the real physical resolution & HDR10 color metadata of `displayMonitorIndex`.
+    [[nodiscard]] virtual core::Status
+    initializeBestDecodeAdapter(std::uint32_t displayMonitorIndex = 0U) {
+        return initializeForMonitor(displayMonitorIndex);
+    }
+
     [[nodiscard]] virtual core::NativeGpuDeviceHandle nativeDevice() const noexcept = 0;
     [[nodiscard]] virtual const DisplayOutputInfo& activeDisplay() const noexcept = 0;
     [[nodiscard]] virtual bool isInitialized() const noexcept = 0;
