@@ -4,6 +4,8 @@
 #include "remoteplay/core/Logging.hpp"
 #include "remoteplay/network/SocketTuning.hpp"
 #include "remoteplay/protocol/RtpMediaHeader.hpp"
+#include "remoteplay/security/CertificatePinning.hpp"
+#include "remoteplay/security/SecureMemory.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,8 +34,10 @@
 #endif
 
 #include <nlohmann/json.hpp>
+#include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 // clang-format on
@@ -103,19 +107,6 @@ void configureTcpSocketTimeouts(NativeSocket sock, std::uint32_t timeoutMs) noex
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
-}
-
-[[nodiscard]] bool equalsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) !=
-            std::tolower(static_cast<unsigned char>(b[i]))) {
-            return false;
-        }
-    }
-    return true;
 }
 
 [[nodiscard]] std::string computeX509Sha256Fingerprint(const X509* cert) {
@@ -489,7 +480,43 @@ core::Status LanDirectSignalingServer::start(const LanSignalingServerConfig& con
     }
     SSL_CTX_set_min_proto_version(impl_->sslCtx, TLS1_3_VERSION);
 
-    if (config.certificatePemFile.has_value() && config.keyPemFile.has_value()) {
+    if (config.certificatePem.has_value() && config.privateKeyPem.has_value()) {
+        BIO* certBio = BIO_new_mem_buf(config.certificatePem->data(),
+                                       static_cast<int>(config.certificatePem->size()));
+        BIO* keyBio = BIO_new_mem_buf(config.privateKeyPem->data(),
+                                      static_cast<int>(config.privateKeyPem->size()));
+        X509* cert = certBio ? PEM_read_bio_X509(certBio, nullptr, nullptr, nullptr) : nullptr;
+        EVP_PKEY* pkey =
+            keyBio ? PEM_read_bio_PrivateKey(keyBio, nullptr, nullptr, nullptr) : nullptr;
+        if (certBio != nullptr) {
+            BIO_free(certBio);
+        }
+        if (keyBio != nullptr) {
+            BIO_free(keyBio);
+        }
+        const bool okCert = (cert != nullptr && SSL_CTX_use_certificate(impl_->sslCtx, cert) == 1);
+        const bool okKey = (pkey != nullptr && SSL_CTX_use_PrivateKey(impl_->sslCtx, pkey) == 1);
+        if (okCert) {
+            impl_->tlsFingerprint = computeX509Sha256Fingerprint(cert);
+        }
+        if (cert != nullptr) {
+            X509_free(cert);
+        }
+        if (pkey != nullptr) {
+            EVP_PKEY_free(pkey);
+        }
+        // Wipe private key copy held inside impl_->config immediately after SSL_CTX load
+        if (impl_->config.privateKeyPem.has_value() && !impl_->config.privateKeyPem->empty()) {
+            security::secureZeroMemory(impl_->config.privateKeyPem->data(),
+                                       impl_->config.privateKeyPem->size());
+            impl_->config.privateKeyPem->clear();
+        }
+        if (!okCert || !okKey) {
+            impl_->cleanup();
+            return core::makeError(core::ErrorCode::AuthFailed,
+                                   "Failed to load in-memory Host TLS certificate/key PEM");
+        }
+    } else if (config.certificatePemFile.has_value() && config.keyPemFile.has_value()) {
         if (SSL_CTX_use_certificate_file(impl_->sslCtx, config.certificatePemFile->c_str(),
                                          SSL_FILETYPE_PEM) != 1 ||
             SSL_CTX_use_PrivateKey_file(impl_->sslCtx, config.keyPemFile->c_str(),
@@ -583,6 +610,13 @@ std::string LanDirectSignalingServer::tlsFingerprintSha256() const {
     return impl_ ? impl_->tlsFingerprint : std::string{};
 }
 
+void applyDeviceIdentity(LanSignalingServerConfig& config,
+                         const security::DeviceIdentity& identity) {
+    config.hostDeviceId = identity.deviceId();
+    config.certificatePem = identity.dtlsCertificatePem();
+    config.privateKeyPem = std::string(identity.dtlsPrivateKeyPemForInMemoryUse());
+}
+
 // ---------------------------------------------------------------------------
 // LanDirectSignalingClient
 // ---------------------------------------------------------------------------
@@ -664,7 +698,8 @@ LanDirectSignalingClient::exchangeOffer(const LanSignalingClientConfig& config,
     }
     if (config.expectedHostTlsFingerprintSha256.has_value() &&
         !config.expectedHostTlsFingerprintSha256->empty() &&
-        !equalsIgnoreCaseAscii(*config.expectedHostTlsFingerprintSha256, peerFp)) {
+        !security::constantTimeFingerprintEquals(*config.expectedHostTlsFingerprintSha256,
+                                                 peerFp)) {
         RP_LOG_ERROR(core::LogCategory::Security,
                      "LAN Host TLS certificate fingerprint mismatch — aborting handshake!");
         cleanup();

@@ -4,6 +4,7 @@
 #include "remoteplay/core/Ids.hpp"
 #include "remoteplay/network/NetworkTypes.hpp"
 #include "remoteplay/network/PeerConnection.hpp"
+#include "remoteplay/security/DeviceIdentity.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -41,8 +42,15 @@ struct LanSignalingServerConfig {
     bool allowLoopback{false};   ///< When false, rejects self-loop (guestDeviceId == hostDeviceId)
     std::optional<std::string> certificatePemFile{};
     std::optional<std::string> keyPemFile{};
+    /// Optional in-memory PEM cert & key (preferred over disk files — never written in plaintext).
+    std::optional<std::string> certificatePem{};
+    std::optional<std::string> privateKeyPem{};
     std::uint32_t handshakeTimeoutMs{2000U};
 };
+
+/// Populates `config` with the Host's persistent DPAPI-backed DeviceIdentity strictly in memory.
+void applyDeviceIdentity(LanSignalingServerConfig& config,
+                         const security::DeviceIdentity& identity);
 
 /// Host-side lightweight OpenSSL TLS 1.3 direct LAN signaling server (zero Internet/server
 /// dependency).

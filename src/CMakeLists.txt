@@ -47,7 +47,14 @@ target_link_libraries(
 )
 
 # 3. rp_security (depends on: rp_core)
-add_library(rp_security STATIC security/SecurityStub.cpp)
+add_library(
+    rp_security
+    STATIC
+        security/CertificatePinning.cpp
+        security/DeviceIdentity.cpp
+        security/SecurityStub.cpp
+        security/WindowsDpapiKeystore.cpp
+)
 add_library(RemotePlay::Security ALIAS rp_security)
 target_include_directories(rp_security PUBLIC "${RP_INCLUDE_DIR}")
 target_link_libraries(
@@ -58,6 +65,9 @@ target_link_libraries(
         OpenSSL::SSL
         OpenSSL::Crypto
 )
+if(WIN32)
+    target_link_libraries(rp_security PRIVATE crypt32)
+endif()
 
 # 4. rp_media (depends on: rp_core)
 set(

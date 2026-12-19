@@ -3,6 +3,8 @@
 #include "remoteplay/core/Logging.hpp"
 #include "remoteplay/network/NetworkRuntime.hpp"
 #include "remoteplay/network/SocketTuning.hpp"
+#include "remoteplay/security/CertificatePinning.hpp"
+#include "remoteplay/security/SecureMemory.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -697,10 +699,12 @@ struct PeerConnection::Impl {
                             std::lock_guard<std::mutex> lock(self->mutex);
                             const bool matchesSdp =
                                 !self->expectedSdpFingerprint.has_value() ||
-                                self->expectedSdpFingerprint->equalsIgnoreCase(liveFp);
+                                security::constantTimeFingerprintEquals(
+                                    self->expectedSdpFingerprint->value, liveFp.value);
                             const bool matchesPin =
                                 !self->config.expectedRemoteFingerprint.has_value() ||
-                                self->config.expectedRemoteFingerprint->equalsIgnoreCase(liveFp);
+                                security::constantTimeFingerprintEquals(
+                                    self->config.expectedRemoteFingerprint->value, liveFp.value);
                             if (matchesSdp && matchesPin) {
                                 self->verifiedRemoteFingerprint = liveFp;
                                 verified = true;
@@ -838,6 +842,14 @@ struct PeerConnection::Impl {
                 pc->close();
             } catch (...) {
             }
+        }
+        if (config.keyPemFile.has_value() && !config.keyPemFile->empty()) {
+            security::secureZeroMemory(config.keyPemFile->data(), config.keyPemFile->size());
+            config.keyPemFile->clear();
+        }
+        if (config.keyPemPass.has_value() && !config.keyPemPass->empty()) {
+            security::secureZeroMemory(config.keyPemPass->data(), config.keyPemPass->size());
+            config.keyPemPass->clear();
         }
     }
 };
@@ -981,7 +993,8 @@ core::Status PeerConnection::setRemoteDescription(const SessionDescription& desc
         {
             std::lock_guard<std::mutex> lock(impl_->mutex);
             if (impl_->config.expectedRemoteFingerprint.has_value() &&
-                !impl_->config.expectedRemoteFingerprint->equalsIgnoreCase(sdpFp)) {
+                !security::constantTimeFingerprintEquals(
+                    impl_->config.expectedRemoteFingerprint->value, sdpFp.value)) {
                 RP_LOG_ERROR(core::LogCategory::Security,
                              "Rejected remote SDP: DTLS fingerprint mismatch against pinned peer");
                 impl_->failedClosed.store(true, std::memory_order_release);
@@ -1298,6 +1311,23 @@ void PeerConnection::close() noexcept {
     if (impl_) {
         impl_->closeAndDetach();
     }
+}
+
+void applyDeviceIdentity(PeerConnectionConfig& config, const security::DeviceIdentity& identity) {
+    config.certificatePemFile = identity.dtlsCertificatePem();
+    config.keyPemFile = std::string(identity.dtlsPrivateKeyPemForInMemoryUse());
+}
+
+bool pinRemoteDtlsFingerprint(PeerConnectionConfig& config, std::string_view expectedSha256) {
+    const std::string normalized = security::normalizeSha256Fingerprint(expectedSha256);
+    if (normalized.empty()) {
+        return false;
+    }
+    config.expectedRemoteFingerprint = CertificateFingerprint{
+        .algorithm = "sha-256",
+        .value = normalized,
+    };
+    return true;
 }
 
 } // namespace remoteplay::network

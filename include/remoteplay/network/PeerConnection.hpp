@@ -2,6 +2,7 @@
 
 #include "remoteplay/core/Error.hpp"
 #include "remoteplay/network/NetworkTypes.hpp"
+#include "remoteplay/security/DeviceIdentity.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -160,5 +161,14 @@ private:
     explicit PeerConnection(std::shared_ptr<Impl> impl);
     std::shared_ptr<Impl> impl_;
 };
+
+/// Populates `config` with the device's persistent DPAPI-backed X.509 DTLS certificate & private
+/// key strictly in memory (libdatachannel parses inline PEM without touching disk).
+void applyDeviceIdentity(PeerConnectionConfig& config, const security::DeviceIdentity& identity);
+
+/// Pins `config.expectedRemoteFingerprint` to `expectedSha256` (normalized uppercase SHA-256).
+/// Returns false if `expectedSha256` is malformed.
+[[nodiscard]] bool pinRemoteDtlsFingerprint(PeerConnectionConfig& config,
+                                            std::string_view expectedSha256);
 
 } // namespace remoteplay::network
