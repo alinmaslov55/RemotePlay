@@ -52,7 +52,10 @@ add_library(
     STATIC
         security/CertificatePinning.cpp
         security/DeviceIdentity.cpp
+        security/PairingCode.cpp
+        security/PairingHandshake.cpp
         security/SecurityStub.cpp
+        security/TrustedDeviceStore.cpp
         security/WindowsDpapiKeystore.cpp
 )
 add_library(RemotePlay::Security ALIAS rp_security)

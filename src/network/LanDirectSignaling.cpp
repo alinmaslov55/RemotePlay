@@ -238,9 +238,148 @@ void configureTcpSocketTimeouts(NativeSocket sock, std::uint32_t timeoutMs) noex
     return out;
 }
 
+[[nodiscard]] std::string hexEncodeBytes(std::span<const std::uint8_t> bytes) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2U);
+    for (const auto b : bytes) {
+        out.push_back(kHex[(b >> 4U) & 0x0FU]);
+        out.push_back(kHex[b & 0x0FU]);
+    }
+    return out;
+}
+
+template <std::size_t N>
+[[nodiscard]] bool hexDecodeFixed(std::string_view hex, std::array<std::uint8_t, N>& out) noexcept {
+    if (hex.size() != N * 2U) {
+        return false;
+    }
+    auto nib = [](char ch) noexcept -> int {
+        if (ch >= '0' && ch <= '9')
+            return ch - '0';
+        if (ch >= 'a' && ch <= 'f')
+            return 10 + (ch - 'a');
+        if (ch >= 'A' && ch <= 'F')
+            return 10 + (ch - 'A');
+        return -1;
+    };
+    for (std::size_t i = 0U; i < N; ++i) {
+        const int hi = nib(hex[i * 2U]);
+        const int lo = nib(hex[i * 2U + 1U]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        out[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+[[nodiscard]] nlohmann::json serializePublicIdentityJson(const security::DevicePublicIdentity& id) {
+    return {
+        {"deviceId", id.deviceId.toHex()},
+        {"certPem", id.dtlsCertificatePem},
+        {"dtlsFp", id.dtlsFingerprintSha256},
+        {"visualFp", id.visualFingerprint},
+        {"bindingSig", hexEncodeBytes(id.dtlsBindingSignature)},
+    };
+}
+
+[[nodiscard]] bool parsePublicIdentityJson(const nlohmann::json& j,
+                                           security::DevicePublicIdentity& out) {
+    if (!j.is_object()) {
+        return false;
+    }
+    auto idRes = core::DeviceId::fromHex(j.value("deviceId", std::string{}));
+    if (!idRes.has_value()) {
+        return false;
+    }
+    out.deviceId = *idRes;
+    out.dtlsCertificatePem = j.value("certPem", std::string{});
+    out.dtlsFingerprintSha256 = j.value("dtlsFp", std::string{});
+    out.visualFingerprint = j.value("visualFp", std::string{});
+    return hexDecodeFixed(j.value("bindingSig", std::string{}), out.dtlsBindingSignature);
+}
+
+[[nodiscard]] std::string serializePairInitJson(const security::PairInitMessage& init) {
+    nlohmann::json j = {
+        {"version", 1},
+        {"type", "pair_init"},
+        {"guestIdentity", serializePublicIdentityJson(init.guestIdentity)},
+        {"guestDeviceName", init.guestDeviceName},
+        {"guestEphPub", hexEncodeBytes(init.guestEphemeralX25519Pub)},
+        {"guestNonce", hexEncodeBytes(init.guestNonce)},
+        {"codeCommit", hexEncodeBytes(init.codeCommitment)},
+        {"guestSig", hexEncodeBytes(init.guestSignature)},
+    };
+    return j.dump();
+}
+
+[[nodiscard]] bool parsePairInitJson(const nlohmann::json& j, security::PairInitMessage& out) {
+    if (!j.is_object() || j.value("version", 0) != 1 ||
+        j.value("type", std::string{}) != "pair_init" || !j.contains("guestIdentity")) {
+        return false;
+    }
+    out = {};
+    if (!parsePublicIdentityJson(j["guestIdentity"], out.guestIdentity)) {
+        return false;
+    }
+    out.guestDeviceName = j.value("guestDeviceName", std::string{});
+    return hexDecodeFixed(j.value("guestEphPub", std::string{}), out.guestEphemeralX25519Pub) &&
+           hexDecodeFixed(j.value("guestNonce", std::string{}), out.guestNonce) &&
+           hexDecodeFixed(j.value("codeCommit", std::string{}), out.codeCommitment) &&
+           hexDecodeFixed(j.value("guestSig", std::string{}), out.guestSignature);
+}
+
+[[nodiscard]] std::string serializePairResponseJson(const security::PairResponseMessage& resp) {
+    nlohmann::json j = {
+        {"version", 1},
+        {"type", "pair_response"},
+        {"accepted", resp.accepted},
+        {"errorCode", static_cast<std::uint32_t>(resp.errorCode)},
+        {"rejectReason", resp.rejectReason},
+        {"hostIdentity", serializePublicIdentityJson(resp.hostIdentity)},
+        {"hostDeviceName", resp.hostDeviceName},
+        {"hostEphPub", hexEncodeBytes(resp.hostEphemeralX25519Pub)},
+        {"hostNonce", hexEncodeBytes(resp.hostNonce)},
+        {"hostConfirmMac", hexEncodeBytes(resp.hostConfirmationMac)},
+        {"hostSig", hexEncodeBytes(resp.hostSignature)},
+    };
+    return j.dump();
+}
+
+[[nodiscard]] bool parsePairResponseJson(std::string_view text,
+                                         security::PairResponseMessage& out) {
+    try {
+        const auto j = nlohmann::json::parse(text);
+        if (!j.is_object() || j.value("version", 0) != 1 ||
+            j.value("type", std::string{}) != "pair_response") {
+            return false;
+        }
+        out = {};
+        out.accepted = j.value("accepted", false);
+        out.errorCode = static_cast<core::ErrorCode>(j.value("errorCode", 0U));
+        out.rejectReason = j.value("rejectReason", std::string{});
+        out.hostDeviceName = j.value("hostDeviceName", std::string{});
+        if (!out.accepted) {
+            return true;
+        }
+        if (!j.contains("hostIdentity") ||
+            !parsePublicIdentityJson(j["hostIdentity"], out.hostIdentity)) {
+            return false;
+        }
+        return hexDecodeFixed(j.value("hostEphPub", std::string{}), out.hostEphemeralX25519Pub) &&
+               hexDecodeFixed(j.value("hostNonce", std::string{}), out.hostNonce) &&
+               hexDecodeFixed(j.value("hostConfirmMac", std::string{}), out.hostConfirmationMac) &&
+               hexDecodeFixed(j.value("hostSig", std::string{}), out.hostSignature);
+    } catch (...) {
+        return false;
+    }
+}
+
 [[nodiscard]] std::string serializeOfferJson(const LanSignalingOffer& offer) {
     nlohmann::json j = {
         {"version", 1},
+        {"type", "offer"},
         {"guestDeviceId", offer.guestDeviceId.toHex()},
         {"guestDeviceName", offer.guestDeviceName},
         {"pairingToken", offer.pairingToken},
@@ -250,6 +389,17 @@ void configureTcpSocketTimeouts(NativeSocket sock, std::uint32_t timeoutMs) noex
     if (offer.offerSdp.fingerprint.has_value()) {
         j["dtlsFpAlg"] = offer.offerSdp.fingerprint->algorithm;
         j["dtlsFpVal"] = offer.offerSdp.fingerprint->value;
+    }
+    if (offer.reconnectProof.has_value()) {
+        const auto& p = *offer.reconnectProof;
+        j["reconnectProof"] = {
+            {"guestDeviceId", p.guestDeviceId.toHex()},
+            {"hostDeviceId", p.hostDeviceId.toHex()},
+            {"guestDtlsFp", p.guestDtlsFingerprintSha256},
+            {"timestampUnixSec", p.timestampUnixSec},
+            {"nonce", hexEncodeBytes(p.nonce)},
+            {"signature", hexEncodeBytes(p.signature)},
+        };
     }
     return j.dump();
 }
@@ -281,6 +431,22 @@ void configureTcpSocketTimeouts(NativeSocket sock, std::uint32_t timeoutMs) noex
         }
         if (j.contains("candidates")) {
             out.hostCandidates = parseCandidatesJson(j["candidates"]);
+        }
+        if (j.contains("reconnectProof") && j["reconnectProof"].is_object()) {
+            const auto& pj = j["reconnectProof"];
+            auto gRes = core::DeviceId::fromHex(pj.value("guestDeviceId", std::string{}));
+            auto hRes = core::DeviceId::fromHex(pj.value("hostDeviceId", std::string{}));
+            security::TrustedReconnectProof p{};
+            if (!gRes.has_value() || !hRes.has_value() ||
+                !hexDecodeFixed(pj.value("nonce", std::string{}), p.nonce) ||
+                !hexDecodeFixed(pj.value("signature", std::string{}), p.signature)) {
+                return false;
+            }
+            p.guestDeviceId = *gRes;
+            p.hostDeviceId = *hRes;
+            p.guestDtlsFingerprintSha256 = pj.value("guestDtlsFp", std::string{});
+            p.timestampUnixSec = pj.value("timestampUnixSec", std::int64_t{0});
+            out.reconnectProof = std::move(p);
         }
         return true;
     } catch (...) {
@@ -348,6 +514,8 @@ struct LanDirectSignalingServer::Impl {
 #endif
     LanSignalingServerConfig config{};
     OfferHandler handler{};
+    mutable std::mutex pairingMutex{};
+    PairingHandler pairingHandler{};
     SSL_CTX* sslCtx{nullptr};
     NativeSocket listenSock{kInvalidSocket};
     std::uint16_t boundPort{0U};
@@ -368,35 +536,72 @@ struct LanDirectSignalingServer::Impl {
         if (SSL_accept(ssl) == 1) {
             std::string reqPayload;
             if (readFramedPayload(ssl, reqPayload)) {
-                LanSignalingOffer offer{};
-                LanSignalingAnswer ans{};
-                ans.hostDeviceId = config.hostDeviceId;
-                ans.hostDeviceName = config.hostDeviceName;
-
-                if (!parseOfferJson(reqPayload, offer)) {
-                    ans.accepted = false;
-                    ans.rejectReason = "Malformed LAN signaling offer";
-                } else if (!config.allowLoopback && !config.hostDeviceId.isZero() &&
-                           offer.guestDeviceId == config.hostDeviceId) {
-                    RP_LOG_WARN(core::LogCategory::Security,
-                                "Blocked self-loop LAN handshake from identical DeviceId");
-                    ans.accepted = false;
-                    ans.rejectReason = "SelfLoopBlocked: Guest DeviceId matches Host DeviceId";
-                } else if (handler) {
-                    ans = handler(offer);
-                    if (ans.hostDeviceId.isZero()) {
-                        ans.hostDeviceId = config.hostDeviceId;
+                std::string msgType;
+                nlohmann::json parsedRoot;
+                try {
+                    parsedRoot = nlohmann::json::parse(reqPayload);
+                    if (parsedRoot.is_object()) {
+                        msgType = parsedRoot.value("type", std::string{"offer"});
                     }
-                    if (ans.hostDeviceName.empty()) {
-                        ans.hostDeviceName = config.hostDeviceName;
-                    }
-                } else {
-                    ans.accepted = false;
-                    ans.rejectReason = "Host signaling handler not registered";
+                } catch (...) {
+                    msgType.clear();
                 }
 
-                const std::string respPayload = serializeAnswerJson(ans);
-                (void)writeFramedPayload(ssl, respPayload);
+                if (msgType == "pair_init") {
+                    security::PairInitMessage init{};
+                    security::PairResponseMessage resp{};
+                    resp.accepted = false;
+                    PairingHandler pHandler;
+                    {
+                        std::lock_guard<std::mutex> lock(pairingMutex);
+                        pHandler = pairingHandler;
+                    }
+                    if (!parsePairInitJson(parsedRoot, init)) {
+                        resp.errorCode = core::ErrorCode::InvalidArgument;
+                        resp.rejectReason = "Malformed PairInit payload";
+                    } else if (!config.allowLoopback && !config.hostDeviceId.isZero() &&
+                               init.guestIdentity.deviceId == config.hostDeviceId) {
+                        resp.errorCode = core::ErrorCode::SelfLoopBlocked;
+                        resp.rejectReason = "SelfLoopBlocked: Guest DeviceId matches Host DeviceId";
+                    } else if (!pHandler) {
+                        resp.errorCode = core::ErrorCode::Unsupported;
+                        resp.rejectReason = "Host pairing handler is not enabled";
+                    } else {
+                        resp = pHandler(init);
+                    }
+                    const std::string respJson = serializePairResponseJson(resp);
+                    (void)writeFramedPayload(ssl, respJson);
+                } else {
+                    LanSignalingOffer offer{};
+                    LanSignalingAnswer ans{};
+                    ans.hostDeviceId = config.hostDeviceId;
+                    ans.hostDeviceName = config.hostDeviceName;
+
+                    if (!parseOfferJson(reqPayload, offer)) {
+                        ans.accepted = false;
+                        ans.rejectReason = "Malformed LAN signaling offer";
+                    } else if (!config.allowLoopback && !config.hostDeviceId.isZero() &&
+                               offer.guestDeviceId == config.hostDeviceId) {
+                        RP_LOG_WARN(core::LogCategory::Security,
+                                    "Blocked self-loop LAN handshake from identical DeviceId");
+                        ans.accepted = false;
+                        ans.rejectReason = "SelfLoopBlocked: Guest DeviceId matches Host DeviceId";
+                    } else if (handler) {
+                        ans = handler(offer);
+                        if (ans.hostDeviceId.isZero()) {
+                            ans.hostDeviceId = config.hostDeviceId;
+                        }
+                        if (ans.hostDeviceName.empty()) {
+                            ans.hostDeviceName = config.hostDeviceName;
+                        }
+                    } else {
+                        ans.accepted = false;
+                        ans.rejectReason = "Host signaling handler not registered";
+                    }
+
+                    const std::string respPayload = serializeAnswerJson(ans);
+                    (void)writeFramedPayload(ssl, respPayload);
+                }
             }
             SSL_shutdown(ssl);
         }
@@ -454,6 +659,11 @@ LanDirectSignalingServer::LanDirectSignalingServer() : impl_(std::make_unique<Im
 
 LanDirectSignalingServer::~LanDirectSignalingServer() {
     stop();
+}
+
+void LanDirectSignalingServer::setPairingHandler(PairingHandler handler) {
+    std::lock_guard<std::mutex> lock(impl_->pairingMutex);
+    impl_->pairingHandler = std::move(handler);
 }
 
 core::Status LanDirectSignalingServer::start(const LanSignalingServerConfig& config,
@@ -617,12 +827,10 @@ void applyDeviceIdentity(LanSignalingServerConfig& config,
     config.privateKeyPem = std::string(identity.dtlsPrivateKeyPemForInMemoryUse());
 }
 
-// ---------------------------------------------------------------------------
-// LanDirectSignalingClient
-// ---------------------------------------------------------------------------
-core::Result<LanSignalingAnswer>
-LanDirectSignalingClient::exchangeOffer(const LanSignalingClientConfig& config,
-                                        const LanSignalingOffer& offer) {
+namespace {
+
+[[nodiscard]] core::Result<std::string>
+exchangeTlsFramedJson(const LanSignalingClientConfig& config, std::string_view requestJson) {
 #ifdef _WIN32
     ScopedWsa wsa;
     if (!wsa.ok()) {
@@ -685,7 +893,6 @@ LanDirectSignalingClient::exchangeOffer(const LanSignalingClientConfig& config,
                                "TLS 1.3 handshake with LAN Host failed");
     }
 
-    // Verify Host X.509 certificate SHA-256 fingerprint before sending any Offer/SDP!
     X509* peerCert = SSL_get1_peer_certificate(ssl);
     const std::string peerFp = computeX509Sha256Fingerprint(peerCert);
     if (peerCert != nullptr) {
@@ -708,24 +915,39 @@ LanDirectSignalingClient::exchangeOffer(const LanSignalingClientConfig& config,
                                "Host");
     }
 
-    const std::string offerJson = serializeOfferJson(offer);
-    if (!writeFramedPayload(ssl, offerJson)) {
+    if (!writeFramedPayload(ssl, requestJson)) {
         cleanup();
         return core::makeError(core::ErrorCode::NetworkError,
-                               "Failed to write LAN signaling offer over TLS 1.3");
+                               "Failed to write LAN signaling payload over TLS 1.3");
     }
 
-    std::string answerJson;
-    if (!readFramedPayload(ssl, answerJson)) {
+    std::string responseJson;
+    if (!readFramedPayload(ssl, responseJson)) {
         cleanup();
         return core::makeError(core::ErrorCode::NetworkError,
-                               "Failed to read LAN signaling answer over TLS 1.3");
+                               "Failed to read LAN signaling response over TLS 1.3");
     }
 
     cleanup();
+    return responseJson;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// LanDirectSignalingClient
+// ---------------------------------------------------------------------------
+core::Result<LanSignalingAnswer>
+LanDirectSignalingClient::exchangeOffer(const LanSignalingClientConfig& config,
+                                        const LanSignalingOffer& offer) {
+    const std::string offerJson = serializeOfferJson(offer);
+    auto respJsonRes = exchangeTlsFramedJson(config, offerJson);
+    if (!respJsonRes.has_value()) {
+        return std::unexpected(std::move(respJsonRes.error()));
+    }
 
     LanSignalingAnswer answer{};
-    if (!parseAnswerJson(answerJson, answer)) {
+    if (!parseAnswerJson(*respJsonRes, answer)) {
         return core::makeError(core::ErrorCode::NetworkError,
                                "Malformed LAN signaling answer JSON from Host");
     }
@@ -733,6 +955,23 @@ LanDirectSignalingClient::exchangeOffer(const LanSignalingClientConfig& config,
         return core::makeError(core::ErrorCode::SelfLoopBlocked, answer.rejectReason);
     }
     return answer;
+}
+
+core::Result<security::PairResponseMessage>
+LanDirectSignalingClient::exchangePairing(const LanSignalingClientConfig& config,
+                                          const security::PairInitMessage& init) {
+    const std::string initJson = serializePairInitJson(init);
+    auto respJsonRes = exchangeTlsFramedJson(config, initJson);
+    if (!respJsonRes.has_value()) {
+        return std::unexpected(std::move(respJsonRes.error()));
+    }
+
+    security::PairResponseMessage resp{};
+    if (!parsePairResponseJson(*respJsonRes, resp)) {
+        return core::makeError(core::ErrorCode::NetworkError,
+                               "Malformed PairResponse JSON from Host");
+    }
+    return resp;
 }
 
 // ---------------------------------------------------------------------------

@@ -14,6 +14,7 @@
 #include "remoteplay/network/NetworkRuntime.hpp"
 #include "remoteplay/network/PeerConnection.hpp"
 #include "remoteplay/network/RtpMediaTransport.hpp"
+#include "remoteplay/security/PairingHandshake.hpp"
 
 #include <array>
 #include <atomic>
@@ -549,9 +550,10 @@ struct GuestSession::Impl {
         return {};
     }
 
-    [[nodiscard]] core::Status performLanHandshake(std::string_view hostAddress,
-                                                   std::uint16_t hostPort,
-                                                   std::optional<std::string> expectedTlsFp) {
+    [[nodiscard]] core::Status
+    performLanHandshake(std::string_view hostAddress, std::uint16_t hostPort,
+                        std::optional<std::string> expectedTlsFp,
+                        std::optional<core::DeviceId> expectedHostDeviceId = std::nullopt) {
         if (auto st =
                 stateMachine.transitionTo(protocol::SessionState::Handshaking,
                                           "Starting pinned TLS 1.3 + LanDirectOnly handshake");
@@ -564,6 +566,14 @@ struct GuestSession::Impl {
         network::PeerConnectionConfig pcCfg{};
         pcCfg.connectionPolicy = network::ConnectionPolicy::LanDirectOnly;
         pcCfg.mtu = 1200U;
+        if (deps.guestIdentity && deps.guestIdentity->isValid()) {
+            network::applyDeviceIdentity(pcCfg, *deps.guestIdentity);
+            config.guestDeviceId = deps.guestIdentity->deviceId();
+            if (expectedHostDeviceId.has_value() && expectedTlsFp.has_value() &&
+                !expectedTlsFp->empty()) {
+                (void)network::pinRemoteDtlsFingerprint(pcCfg, *expectedTlsFp);
+            }
+        }
         auto pcRes = network::PeerConnection::create(pcCfg);
         if (!pcRes.has_value()) {
             return std::unexpected(std::move(pcRes.error()));
@@ -623,6 +633,16 @@ struct GuestSession::Impl {
         lanOffer.offerSdp = std::move(offerRes->description);
         lanOffer.hostCandidates = std::move(offerRes->hostCandidates);
 
+        if (deps.guestIdentity && deps.guestIdentity->isValid() &&
+            expectedHostDeviceId.has_value() && !expectedHostDeviceId->isZero()) {
+            auto proofRes = security::PairingHandshake::createTrustedReconnectProof(
+                *deps.guestIdentity, *expectedHostDeviceId);
+            if (!proofRes.has_value()) {
+                return std::unexpected(std::move(proofRes.error()));
+            }
+            lanOffer.reconnectProof = std::move(*proofRes);
+        }
+
         network::LanSignalingClientConfig cliCfg{};
         cliCfg.hostAddress = std::string(hostAddress);
         cliCfg.hostPort = hostPort;
@@ -633,7 +653,11 @@ struct GuestSession::Impl {
             return std::unexpected(std::move(ansRes.error()));
         }
         if (!ansRes->accepted) {
-            return core::makeError(core::ErrorCode::ConnectionRefused, ansRes->rejectReason);
+            const core::ErrorCode err =
+                (ansRes->rejectReason.find("PermissionDenied") != std::string::npos)
+                    ? core::ErrorCode::PermissionDenied
+                    : core::ErrorCode::ConnectionRefused;
+            return core::makeError(err, ansRes->rejectReason);
         }
 
         if (auto st = peerConnection->setRemoteDescription(ansRes->answerSdp); !st.has_value()) {
@@ -797,7 +821,7 @@ GuestSession::connectViaLanDiscovery(const GuestSessionConfig& config,
     }
 
     auto hs = impl_->performLanHandshake(targetHost->address, targetHost->signalingPort,
-                                         targetHost->tlsFingerprintSha256);
+                                         targetHost->tlsFingerprintSha256, targetHost->deviceId);
     if (!hs.has_value()) {
         impl_->teardownAll();
         return hs;
@@ -805,10 +829,35 @@ GuestSession::connectViaLanDiscovery(const GuestSessionConfig& config,
     return {};
 }
 
+core::Result<security::DevicePublicIdentity> GuestSession::pairDirect(
+    std::string_view hostAddress, std::uint16_t hostPort,
+    std::optional<std::string> expectedHostTlsFingerprint, std::string_view pairingCode,
+    const security::DeviceIdentity& guestIdentity, std::string_view guestDeviceName) {
+    auto stateRes =
+        security::PairingHandshake::beginGuestPairing(guestIdentity, guestDeviceName, pairingCode);
+    if (!stateRes.has_value()) {
+        return std::unexpected(std::move(stateRes.error()));
+    }
+
+    network::LanSignalingClientConfig cliCfg{};
+    cliCfg.hostAddress = std::string(hostAddress);
+    cliCfg.hostPort = hostPort;
+    cliCfg.expectedHostTlsFingerprintSha256 = std::move(expectedHostTlsFingerprint);
+
+    auto respRes =
+        network::LanDirectSignalingClient::exchangePairing(cliCfg, stateRes->initMessage);
+    if (!respRes.has_value()) {
+        return std::unexpected(std::move(respRes.error()));
+    }
+
+    return security::PairingHandshake::completeGuestPairing(*stateRes, *respRes);
+}
+
 core::Status GuestSession::connectDirect(const GuestSessionConfig& config,
                                          std::string_view hostAddress, std::uint16_t hostPort,
                                          std::optional<std::string> expectedTlsFingerprint,
-                                         GuestSessionDependencies deps) {
+                                         GuestSessionDependencies deps,
+                                         std::optional<core::DeviceId> expectedHostDeviceId) {
     if (impl_->stateMachine.currentState() != protocol::SessionState::Idle) {
         return core::makeError(core::ErrorCode::AlreadyInitialized,
                                "GuestSession is not in Idle state");
@@ -817,7 +866,8 @@ core::Status GuestSession::connectDirect(const GuestSessionConfig& config,
         impl_->teardownAll();
         return st;
     }
-    auto hs = impl_->performLanHandshake(hostAddress, hostPort, std::move(expectedTlsFingerprint));
+    auto hs = impl_->performLanHandshake(hostAddress, hostPort, std::move(expectedTlsFingerprint),
+                                         expectedHostDeviceId);
     if (!hs.has_value()) {
         impl_->teardownAll();
         return hs;

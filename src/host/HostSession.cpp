@@ -14,6 +14,7 @@
 #include "remoteplay/network/NetworkRuntime.hpp"
 #include "remoteplay/network/PeerConnection.hpp"
 #include "remoteplay/network/RtpMediaTransport.hpp"
+#include "remoteplay/security/PairingHandshake.hpp"
 
 #include <array>
 #include <atomic>
@@ -69,6 +70,7 @@ struct HostSession::Impl {
         ControlPayload = 2,
         UserReconfigure = 3,
         DeadPeer = 4,
+        GuestRevoked = 5,
     };
 
     struct ControlEvent {
@@ -77,6 +79,7 @@ struct HostSession::Impl {
         core::QualityPolicy newPolicy{};
         std::optional<media::DisplayOutputInfo> newDisplay{};
         network::DeadPeerReason deadReason{network::DeadPeerReason::None};
+        core::DeviceId revokedDeviceId{};
     };
 
     protocol::SessionStateMachine stateMachine{};
@@ -90,6 +93,8 @@ struct HostSession::Impl {
     std::string lastExplanation{};
     std::uint32_t reconfigureEpoch{0U};
     std::uint32_t pendingAckEpoch{0U};
+    std::optional<core::DeviceId> activeGuestDeviceId{};
+    std::uint64_t revocationListenerId{0U};
 
     // Callbacks (guarded by cbMutex)
     mutable std::mutex cbMutex{};
@@ -604,6 +609,60 @@ struct HostSession::Impl {
             }
             break;
         }
+        case EventKind::GuestRevoked: {
+                bool matchesActive = false;
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    matchesActive =
+                        activeGuestDeviceId.has_value() && (*activeGuestDeviceId == ev.revokedDeviceId);
+                }
+                if (!matchesActive) {
+                    break;
+                }
+
+                // Immediately halt streaming, release remote inputs, notify Guest, and drop
+                // PeerConnection
+                stopStreamingWorkers();
+                if (deps.inputInjector) {
+                    deps.inputInjector->releaseAllRemoteInputs();
+                }
+                if (dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
+                    (void)dataMux.sendDisconnectImmediate(
+                        static_cast<std::uint16_t>(core::ErrorCode::PermissionDenied));
+                }
+                if (videoTrack) {
+                    videoTrack->onRtpPacket(nullptr);
+                    videoTrack->close();
+                    videoTrack.reset();
+                }
+                if (mediaSenderInitialized) {
+                    mediaSender.shutdown();
+                    mediaSenderInitialized = false;
+                }
+                dataMux.shutdown();
+                if (peerConnection) {
+                    peerConnection->close();
+                    peerConnection.reset();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    activeGuestDeviceId.reset();
+                    lastGuestCaps.reset();
+                    lastExplanation = "Trusted Guest device was revoked; active session terminated";
+                }
+
+                // Return Host to DiscoveringOrSignaling so Host remains ready for re-pairing
+                const auto cur = stateMachine.currentState();
+                if (cur == protocol::SessionState::Streaming ||
+                    cur == protocol::SessionState::Negotiating ||
+                    cur == protocol::SessionState::Handshaking) {
+                    (void)stateMachine.transitionTo(protocol::SessionState::Reconnecting,
+                                                    "Trusted Guest revoked");
+                    (void)stateMachine.transitionTo(protocol::SessionState::DiscoveringOrSignaling,
+                                                    "Ready for pairing or trusted reconnect");
+                }
+                break;
+            }
         }
     }
 
@@ -623,6 +682,34 @@ struct HostSession::Impl {
         }
     }
 
+    security::PairResponseMessage handleIncomingPairing(const security::PairInitMessage& init) {
+        if (!deps.hostIdentity || !deps.pairingCodeManager) {
+            security::PairResponseMessage rej{};
+            rej.accepted = false;
+            rej.errorCode = core::ErrorCode::Unsupported;
+            rej.rejectReason = "Host pairing is not configured";
+            return rej;
+        }
+
+        auto outcome = security::PairingHandshake::processHostPairing(
+            *deps.hostIdentity, config.hostDeviceName, *deps.pairingCodeManager, init);
+        if (outcome.response.accepted && outcome.pairedGuest.has_value() &&
+            deps.trustedDeviceStore) {
+            security::TrustedDeviceRecord rec{};
+            rec.deviceId = outcome.pairedGuest->deviceId;
+            rec.deviceName = outcome.pairedGuestName;
+            rec.dtlsFingerprintSha256 = outcome.pairedGuest->dtlsFingerprintSha256;
+            rec.visualFingerprint = outcome.pairedGuest->visualFingerprint;
+            if (auto st = deps.trustedDeviceStore->addOrUpdate(rec); !st.has_value()) {
+                outcome.response.accepted = false;
+                outcome.response.errorCode = st.error().code;
+                outcome.response.rejectReason =
+                    "Failed to persist trusted device: " + st.error().message;
+            }
+        }
+        return outcome.response;
+    }
+
     network::LanSignalingAnswer handleIncomingOffer(const network::LanSignalingOffer& offer) {
         network::LanSignalingAnswer ans{};
         ans.hostDeviceId = config.hostDeviceId;
@@ -632,6 +719,30 @@ struct HostSession::Impl {
             ans.accepted = false;
             ans.rejectReason = "HostSession is stopping";
             return ans;
+        }
+
+        std::optional<std::string> pinnedGuestDtlsFp;
+        if (config.requireTrustedOrPairing) {
+            if (!deps.trustedDeviceStore) {
+                ans.accepted = false;
+                ans.rejectReason = "PermissionDenied: Host TrustedDeviceStore not configured";
+                return ans;
+            }
+            if (!offer.reconnectProof.has_value()) {
+                ans.accepted = false;
+                ans.rejectReason =
+                    "PermissionDenied: Untrusted Guest must pair or present TrustedReconnectProof";
+                return ans;
+            }
+            auto trustRes = deps.trustedDeviceStore->verifyReconnectRequest(*offer.reconnectProof,
+                                                                            config.hostDeviceId);
+            if (!trustRes.has_value()) {
+                ans.accepted = false;
+                ans.rejectReason = "PermissionDenied: " + trustRes.error().message;
+                return ans;
+            }
+            pinnedGuestDtlsFp = trustRes->dtlsFingerprintSha256;
+            deps.trustedDeviceStore->recordConnected(offer.guestDeviceId);
         }
 
         // Transition DiscoveringOrSignaling -> Handshaking
@@ -646,7 +757,14 @@ struct HostSession::Impl {
         network::PeerConnectionConfig pcCfg{};
         pcCfg.connectionPolicy = network::ConnectionPolicy::LanDirectOnly;
         pcCfg.mtu = 1200U;
-        pcCfg.expectedRemoteFingerprint = offer.offerSdp.fingerprint;
+        if (deps.hostIdentity && deps.hostIdentity->isValid()) {
+            network::applyDeviceIdentity(pcCfg, *deps.hostIdentity);
+        }
+        if (pinnedGuestDtlsFp.has_value()) {
+            (void)network::pinRemoteDtlsFingerprint(pcCfg, *pinnedGuestDtlsFp);
+        } else {
+            pcCfg.expectedRemoteFingerprint = offer.offerSdp.fingerprint;
+        }
 
         auto pcRes = network::PeerConnection::create(pcCfg);
         if (!pcRes.has_value()) {
@@ -720,6 +838,10 @@ struct HostSession::Impl {
         }
 
         peerConnection = std::move(pc);
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            activeGuestDeviceId = offer.guestDeviceId;
+        }
         ans.accepted = true;
         ans.answerSdp = std::move(gathered->description);
         ans.hostCandidates = std::move(gathered->hostCandidates);
@@ -728,6 +850,11 @@ struct HostSession::Impl {
 
     void teardownAll() noexcept {
         stopping.store(true, std::memory_order_release);
+
+        if (deps.trustedDeviceStore && revocationListenerId != 0U) {
+            deps.trustedDeviceStore->removeRevocationListener(revocationListenerId);
+            revocationListenerId = 0U;
+        }
 
         // 1. Stop signaling & discovery first so no new incoming offers arrive
         advertiser.stop();
@@ -896,11 +1023,35 @@ core::Status HostSession::start(const HostSessionConfig& config, HostSessionDepe
 
     // Start TLS 1.3 Direct LAN Signaling Server
     network::LanSignalingServerConfig srvCfg{};
-    srvCfg.hostDeviceId = impl_->config.hostDeviceId;
+    if (impl_->deps.hostIdentity && impl_->deps.hostIdentity->isValid()) {
+        network::applyDeviceIdentity(srvCfg, *impl_->deps.hostIdentity);
+        impl_->config.hostDeviceId = impl_->deps.hostIdentity->deviceId();
+    } else {
+        srvCfg.hostDeviceId = impl_->config.hostDeviceId;
+    }
     srvCfg.hostDeviceName = impl_->config.hostDeviceName;
     srvCfg.bindAddress = impl_->config.bindAddress;
     srvCfg.listenPort = impl_->config.signalingListenPort;
     srvCfg.allowLoopback = impl_->config.allowLoopback;
+
+    if (impl_->deps.pairingCodeManager && impl_->deps.hostIdentity) {
+        impl_->signalingServer.setPairingHandler([this](const security::PairInitMessage& init) {
+            return impl_->handleIncomingPairing(init);
+        });
+    }
+
+    if (impl_->deps.trustedDeviceStore) {
+        impl_->revocationListenerId = impl_->deps.trustedDeviceStore->addRevocationListener(
+            [this](const core::DeviceId& revokedId) {
+                if (impl_->deps.inputInjector) {
+                    impl_->deps.inputInjector->releaseAllRemoteInputs();
+                }
+                Impl::ControlEvent ev{};
+                ev.kind = Impl::EventKind::GuestRevoked;
+                ev.revokedDeviceId = revokedId;
+                impl_->enqueueEvent(std::move(ev));
+            });
+    }
 
     if (auto st = impl_->signalingServer.start(srvCfg,
                                                [this](const network::LanSignalingOffer& offer) {

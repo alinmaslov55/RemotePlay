@@ -12,6 +12,9 @@
 #include "remoteplay/media/SessionFidelityNegotiator.hpp"
 #include "remoteplay/protocol/LanDiscoveryProtocol.hpp"
 #include "remoteplay/protocol/SessionControlProtocol.hpp"
+#include "remoteplay/security/DeviceIdentity.hpp"
+#include "remoteplay/security/PairingCode.hpp"
+#include "remoteplay/security/TrustedDeviceStore.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +38,10 @@ struct HostSessionDependencies {
     std::optional<media::DisplayOutputInfo> displayOverride{};
     std::optional<media::EncoderCapabilities> encoderCapabilitiesOverride{};
     protocol::AudioCapabilityWire audioCapabilities{};
+    /// Optional persistent identity, pairing manager, and trusted device store.
+    std::shared_ptr<security::DeviceIdentity> hostIdentity{};
+    std::shared_ptr<security::PairingCodeManager> pairingCodeManager{};
+    std::shared_ptr<security::TrustedDeviceStore> trustedDeviceStore{};
 };
 
 /// Configuration for a single Host streaming session lifecycle.
@@ -52,6 +59,7 @@ struct HostSessionConfig {
     bool enableUdpBeacon{true};
     std::uint16_t udpBeaconPort{protocol::kDefaultLanBeaconPort};
     bool allowLoopback{false};
+    bool requireTrustedOrPairing{false}; ///< When true, rejects untrusted/revoked Guests
     bool enablePacketPacing{true};
     bool enableHeartbeatMonitor{true};
     std::uint32_t heartbeatDeadTimeoutMs{1500U};

@@ -5,6 +5,7 @@
 #include "remoteplay/network/NetworkTypes.hpp"
 #include "remoteplay/network/PeerConnection.hpp"
 #include "remoteplay/security/DeviceIdentity.hpp"
+#include "remoteplay/security/PairingHandshake.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -20,6 +21,7 @@ struct LanSignalingOffer {
     core::DeviceId guestDeviceId{};
     std::string guestDeviceName{};
     std::string pairingToken{};
+    std::optional<security::TrustedReconnectProof> reconnectProof{};
     SessionDescription offerSdp{};
     std::vector<IceCandidate> hostCandidates{};
 };
@@ -57,6 +59,8 @@ void applyDeviceIdentity(LanSignalingServerConfig& config,
 class LanDirectSignalingServer final {
 public:
     using OfferHandler = std::function<LanSignalingAnswer(const LanSignalingOffer&)>;
+    using PairingHandler =
+        std::function<security::PairResponseMessage(const security::PairInitMessage&)>;
 
     LanDirectSignalingServer();
     ~LanDirectSignalingServer();
@@ -65,6 +69,9 @@ public:
     LanDirectSignalingServer& operator=(const LanDirectSignalingServer&) = delete;
     LanDirectSignalingServer(LanDirectSignalingServer&&) = delete;
     LanDirectSignalingServer& operator=(LanDirectSignalingServer&&) = delete;
+
+    /// Registers an optional authenticated pairing handler for PairInit requests.
+    void setPairingHandler(PairingHandler handler);
 
     [[nodiscard]] core::Status start(const LanSignalingServerConfig& config, OfferHandler handler);
     void stop() noexcept;
@@ -97,6 +104,11 @@ public:
     /// local Host ICE candidates, and returns Host's Answer in a single round-trip.
     [[nodiscard]] static core::Result<LanSignalingAnswer>
     exchangeOffer(const LanSignalingClientConfig& config, const LanSignalingOffer& offer);
+
+    /// Connects via TLS 1.3, verifies optional pinned Host TLS fingerprint, and executes a
+    /// authenticated pairing exchange (PairInit -> PairResponse) in one round-trip.
+    [[nodiscard]] static core::Result<security::PairResponseMessage>
+    exchangePairing(const LanSignalingClientConfig& config, const security::PairInitMessage& init);
 };
 
 // ---------------------------------------------------------------------------

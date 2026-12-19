@@ -2,7 +2,7 @@
 
 > **Baseline Architecture Reference:** [RemotePlay_Project_Architecture.md](RemotePlay_Project_Architecture.md)  
 > **Document Type:** Engineering Requirements Analysis & Feature Backlog  
-> **Project Status:** Active (`18 / 54` features implemented — Phase 0 complete; Phase 1 `CAP-001`, `CAP-003`, `ENC-001`, `ENC-002`, `DEC-001`, `DEC-002`, `DEC-003`, `NET-001`, `NET-002`, `NET-003`, `NET-004`, `SES-001`, `SEC-001` complete)  
+> **Project Status:** Active (`19 / 54` features implemented — Phase 0 complete; Phase 1 `CAP-001`, `CAP-003`, `ENC-001`, `ENC-002`, `DEC-001`, `DEC-002`, `DEC-003`, `NET-001`, `NET-002`, `NET-003`, `NET-004`, `SES-001`, `SEC-001`, `SEC-002` complete)  
 > **Primary Platform:** Windows-first (C++20/23, SDL3 + Dear ImGui, Direct3D 11/12, FFmpeg + Direct NVENC), cross-platform-ready interfaces for Linux & macOS
 
 ---
@@ -219,7 +219,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `INP-005` | Host Virtual Gamepad Abstraction & Modern Windows VHF/UMDF2 HID Driver | Host | Phase 4 | P0 | `INP-001`, `SEC-004` | `Not Started` |
 | `INP-006` | Simultaneous Local + Remote Input Arbitrator & Stuck-Input Failsafe | Host | Phase 4 | P0 | `INP-003`, `INP-005`, `SEC-005` | `Not Started` |
 | `SEC-001` | Cryptographic Device Identity (Ed25519 Keys, Cert Pinning & Keystore) | Shared | Phase 1 | P0 | `FND-002` | `Done` |
-| `SEC-002` | Expiring Pairing Code Flow & Trusted Device Management | Dual-Mode | Phase 1 | P0 | `SEC-001`, `NET-004` | `Not Started` |
+| `SEC-002` | Expiring Pairing Code Flow & Trusted Device Management | Dual-Mode | Phase 1 | P0 | `SEC-001`, `NET-004` | `Done` |
 | `SEC-003` | Explicit Host Session Approval, Mutual Auth & Session Expiration | Dual-Mode | Phase 6 | P0 | `SEC-001`, `SEC-002`, `NET-003` | `Not Started` |
 | `SEC-004` | Host-Enforced Fine-Grained Runtime Permission Engine | Host | Phase 2 | P0 | `FND-002`, `NET-003` | `Not Started` |
 | `SEC-005` | Global Hotkey Emergency Input Kill Switch & Instant Termination | Host | Phase 2 | P0 | `SEC-004`, `FND-003` | `Not Started` |
@@ -818,7 +818,7 @@ flowchart TD
   - MitM attempt altering DTLS fingerprints fails handshake 100% of the time.
 
 #### `SEC-002` — Expiring Pairing Code Flow & Trusted Device Management
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Dual-Mode` | **Phase:** `Phase 1` | **Priority:** `P0`
 - **Dependencies:** `SEC-001`, `NET-004` *(extends seamlessly to `NET-005` in Phase 5)*
 - **What Needs to Be Done:**

@@ -10,6 +10,7 @@
 #include "remoteplay/media/IVideoRenderer.hpp"
 #include "remoteplay/protocol/LanDiscoveryProtocol.hpp"
 #include "remoteplay/protocol/SessionControlProtocol.hpp"
+#include "remoteplay/security/DeviceIdentity.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +33,8 @@ struct GuestSessionDependencies {
     std::optional<media::DisplayOutputInfo> displayOverride{};
     std::optional<media::DecoderCapabilities> decoderCapabilitiesOverride{};
     protocol::AudioCapabilityWire audioCapabilities{};
+    /// Optional persistent Guest DeviceIdentity (enables pinned DTLS & trusted reconnect).
+    std::shared_ptr<security::DeviceIdentity> guestIdentity{};
 };
 
 /// Configuration for a single Guest streaming session lifecycle.
@@ -91,12 +94,20 @@ public:
     connectViaLanDiscovery(const GuestSessionConfig& config, GuestSessionDependencies deps = {},
                            std::optional<core::DeviceId> expectedHostDeviceId = {});
 
+    /// Executes a SEC-002 authenticated pairing exchange with a LAN Host using an expiring
+    /// single-use pairing code and returns the cryptographically verified Host public identity.
+    [[nodiscard]] static core::Result<security::DevicePublicIdentity>
+    pairDirect(std::string_view hostAddress, std::uint16_t hostPort,
+               std::optional<std::string> expectedHostTlsFingerprint, std::string_view pairingCode,
+               const security::DeviceIdentity& guestIdentity, std::string_view guestDeviceName);
+
     /// Connects directly to a known LAN Host address/port with optional SHA-256 TLS pinning
-    /// (Idle -> Handshaking -> Negotiating -> Streaming).
-    [[nodiscard]] core::Status connectDirect(const GuestSessionConfig& config,
-                                             std::string_view hostAddress, std::uint16_t hostPort,
-                                             std::optional<std::string> expectedTlsFingerprint = {},
-                                             GuestSessionDependencies deps = {});
+    /// and optional Host DeviceId for one-click trusted reconnect proof signing.
+    [[nodiscard]] core::Status
+    connectDirect(const GuestSessionConfig& config, std::string_view hostAddress,
+                  std::uint16_t hostPort, std::optional<std::string> expectedTlsFingerprint = {},
+                  GuestSessionDependencies deps = {},
+                  std::optional<core::DeviceId> expectedHostDeviceId = {});
 
     /// Requests a live mid-session quality policy change from the Host over `control`.
     [[nodiscard]] core::Status requestReconfigure(const core::QualityPolicy& newPolicy);

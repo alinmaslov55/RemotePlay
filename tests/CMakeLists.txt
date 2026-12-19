@@ -13,6 +13,7 @@ set(
     lan_direct_test.cpp
     logging_test.cpp
     mock_pipeline_test.cpp
+    pairing_and_trust_test.cpp
     peer_connection_test.cpp
     rtp_media_transport_test.cpp
     session_state_negotiation_test.cpp
