@@ -40,7 +40,7 @@ struct PacketPacer::Impl {
     PacketDispatchCallback dispatchFn{};
 
     core::MpscQueue<HighPrioItem, 2048> highPrioQueue{};
-    core::SpscQueue<VideoItem, 8192> videoQueue{};
+    core::SpscQueue<VideoItem, 16384> videoQueue{};
 
     std::atomic<bool> running{false};
     std::atomic<std::uint64_t> highPrioritySent{0};

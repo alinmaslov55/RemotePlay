@@ -163,6 +163,15 @@ struct LanIpv4Interface {
                          [](const LanIpv4Interface& a, const LanIpv4Interface& b) {
                              return a.priority > b.priority;
                          });
+        // If any real physical LAN adapter is up (priority >= 100), prune virtual-only
+        // adapters (VirtualBox Host-Only, VMware, WSL/Hyper-V vEthernet, VPN tunnels) so
+        // beacons never advertise or get overwritten by 192.168.56.1 when Wi-Fi/Ethernet is UP.
+        const bool hasPhysicalNic =
+            std::any_of(result.begin(), result.end(),
+                        [](const LanIpv4Interface& x) { return x.priority >= 100; });
+        if (hasPhysicalNic) {
+            std::erase_if(result, [](const LanIpv4Interface& x) { return x.priority < 100; });
+        }
     }
 #endif
     return result;
@@ -623,9 +632,8 @@ struct LanHostBrowser::Impl {
         entry.deviceName = ann.deviceName;
         const bool hasAdvIp = (ann.advertisedIpv4[0] | ann.advertisedIpv4[1] |
                                ann.advertisedIpv4[2] | ann.advertisedIpv4[3]) != 0U;
-        entry.address = !senderIp.empty()
-                            ? senderIp
-                            : (hasAdvIp ? formatIpv4Bytes(ann.advertisedIpv4) : "127.0.0.1");
+        entry.address = hasAdvIp ? formatIpv4Bytes(ann.advertisedIpv4)
+                                 : (!senderIp.empty() ? senderIp : "127.0.0.1");
         entry.family = IpFamily::Ipv4;
         entry.signalingPort = ann.signalingPort;
         entry.capabilityFlags = ann.capabilityFlags;

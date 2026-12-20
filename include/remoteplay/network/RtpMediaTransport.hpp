@@ -21,7 +21,7 @@ struct MediaTransportSenderConfig {
     std::uint32_t videoSsrc{0x52505601U};
     std::uint32_t audioSsrc{0x52504101U};
     std::size_t mtuBytes{protocol::kDefaultMtuBytes}; ///< <= 1400 B to prevent IP fragmentation
-    std::uint32_t poolPacketBlocks{8192U};   ///< Pre-allocated slab blocks (0 steady allocs)
+    std::uint32_t poolPacketBlocks{24576U};  ///< Pre-allocated slab blocks (0 steady allocs)
     std::uint32_t frameIntervalUs{16667U};   ///< Target frame interval (16.67 ms = 60 FPS)
     std::int64_t maxNackDeadlineUs{12000LL}; ///< Cutoff past which NACKs are suppressed
     protocol::AdaptiveFecConfig fec{};

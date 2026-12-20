@@ -20,15 +20,6 @@
 #include <iostream>
 #include <thread>
 
-#ifdef _WIN32
-// Hint Windows hybrid graphics drivers (NVIDIA Optimus / AMD Switchable Graphics) to bind
-// RemotePlay to the high-performance discrete GPU (NVENC / NVDEC 4:4:4 hardware silicon).
-extern "C" {
-__declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001UL;
-__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
-}
-#endif
-
 namespace {
 
 std::atomic<bool> g_shutdownRequested{false};

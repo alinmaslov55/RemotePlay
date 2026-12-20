@@ -360,6 +360,7 @@ public:
                 sourceD3d11Device_ = d3d11Dev;
                 d3d11Dev->GetImmediateContext(&sourceD3d11Context_);
                 d3d11Device_ = std::move(*nvDevRes);
+                d3d11Device_->GetImmediateContext(&nvD3d11Context_);
                 crossAdapterBridge_ = true;
                 RP_LOG_INFO(core::LogCategory::Encode,
                             "Hybrid GPU detected (capture vendor=0x{:04X}); enabled zero-CPU-copy "
@@ -719,13 +720,18 @@ public:
         d3d12BitstreamResource_.Reset();
         d3d12Device_.Reset();
         d3d11Device_.Reset();
+        nvD3d11Context_.Reset();
         nvSharedTex_.Reset();
         srcSharedTex_.Reset();
+        srcStagingTex_.Reset();
+        srcKeyedMutex_.Reset();
+        nvKeyedMutex_.Reset();
         sourceD3d11Context_.Reset();
         sourceD3d11Device_.Reset();
         sharedWidth_ = 0U;
         sharedHeight_ = 0U;
         sharedFormat_ = DXGI_FORMAT_UNKNOWN;
+        bridgeMode_ = CrossAdapterBridgeMode::None;
         crossAdapterBridge_ = false;
 
         nvLib_.unload();
@@ -1456,7 +1462,7 @@ private:
 
     [[nodiscard]] core::Result<core::NativeGpuTextureHandle>
     bridgeCrossAdapterD3D11Surface(const core::NativeGpuTextureHandle& srcSurface) {
-        if (!sourceD3d11Device_ || !sourceD3d11Context_ || !d3d11Device_) {
+        if (!sourceD3d11Device_ || !sourceD3d11Context_ || !d3d11Device_ || !nvD3d11Context_) {
             return core::makeError(core::ErrorCode::NotInitialized,
                                    "Hybrid NVENC cross-adapter bridge is not initialized");
         }
@@ -1464,54 +1470,158 @@ private:
         D3D11_TEXTURE2D_DESC srcDesc{};
         srcTex->GetDesc(&srcDesc);
 
-        if (!srcSharedTex_ || !nvSharedTex_ || sharedWidth_ != srcDesc.Width ||
+        if (bridgeMode_ == CrossAdapterBridgeMode::None || sharedWidth_ != srcDesc.Width ||
             sharedHeight_ != srcDesc.Height || sharedFormat_ != srcDesc.Format) {
             srcSharedTex_.Reset();
             nvSharedTex_.Reset();
+            srcStagingTex_.Reset();
+            srcKeyedMutex_.Reset();
+            nvKeyedMutex_.Reset();
+            bridgeMode_ = CrossAdapterBridgeMode::None;
 
-            D3D11_TEXTURE2D_DESC sharedDesc{};
-            sharedDesc.Width = srcDesc.Width;
-            sharedDesc.Height = srcDesc.Height;
-            sharedDesc.MipLevels = 1U;
-            sharedDesc.ArraySize = 1U;
-            sharedDesc.Format = srcDesc.Format;
-            sharedDesc.SampleDesc.Count = 1U;
-            sharedDesc.Usage = D3D11_USAGE_DEFAULT;
-            sharedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            sharedDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+            // Path A (preferred): WDDM NT Handle GPU-to-GPU cross-adapter texture sharing.
+            // Works directly across adapters without CPU involvement when both KMDs allow it.
+            ComPtr<ID3D11Device1> nvDev1;
+            if (SUCCEEDED(d3d11Device_.As(&nvDev1)) && nvDev1) {
+                for (UINT miscFlags : {static_cast<UINT>(D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
+                                                         D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX),
+                                       static_cast<UINT>(D3D11_RESOURCE_MISC_SHARED_NTHANDLE)}) {
+                    D3D11_TEXTURE2D_DESC sharedDesc{};
+                    sharedDesc.Width = srcDesc.Width;
+                    sharedDesc.Height = srcDesc.Height;
+                    sharedDesc.MipLevels = 1U;
+                    sharedDesc.ArraySize = 1U;
+                    sharedDesc.Format = srcDesc.Format;
+                    sharedDesc.SampleDesc.Count = 1U;
+                    sharedDesc.Usage = D3D11_USAGE_DEFAULT;
+                    sharedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    sharedDesc.MiscFlags = miscFlags;
 
-            if (FAILED(sourceD3d11Device_->CreateTexture2D(&sharedDesc, nullptr, &srcSharedTex_)) ||
-                !srcSharedTex_) {
-                return core::makeError(core::ErrorCode::EncoderError,
-                                       "Failed to allocate cross-adapter shared D3D11 texture");
+                    ComPtr<ID3D11Texture2D> candidateSrc;
+                    if (FAILED(sourceD3d11Device_->CreateTexture2D(&sharedDesc, nullptr,
+                                                                   &candidateSrc)) ||
+                        !candidateSrc) {
+                        continue;
+                    }
+                    ComPtr<IDXGIResource1> dxgiRes1;
+                    HANDLE ntHandle = nullptr;
+                    if (FAILED(candidateSrc.As(&dxgiRes1)) ||
+                        FAILED(dxgiRes1->CreateSharedHandle(
+                            nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                            nullptr, &ntHandle)) ||
+                        ntHandle == nullptr) {
+                        continue;
+                    }
+                    ComPtr<ID3D11Texture2D> candidateNv;
+                    const HRESULT hrOpen =
+                        nvDev1->OpenSharedResource1(ntHandle, IID_PPV_ARGS(&candidateNv));
+                    ::CloseHandle(ntHandle);
+                    if (SUCCEEDED(hrOpen) && candidateNv) {
+                        srcSharedTex_ = std::move(candidateSrc);
+                        nvSharedTex_ = std::move(candidateNv);
+                        if ((miscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0U) {
+                            (void)srcSharedTex_.As(&srcKeyedMutex_);
+                            (void)nvSharedTex_.As(&nvKeyedMutex_);
+                            bridgeMode_ = CrossAdapterBridgeMode::NtSharedKeyedMutex;
+                        } else {
+                            bridgeMode_ = CrossAdapterBridgeMode::NtSharedDirect;
+                        }
+                        RP_LOG_INFO(core::LogCategory::Encode,
+                                    "Cross-adapter NVENC using GPU-to-GPU NT shared texture "
+                                    "(keyedMutex={})",
+                                    bridgeMode_ == CrossAdapterBridgeMode::NtSharedKeyedMutex);
+                        break;
+                    }
+                }
             }
-            ComPtr<IDXGIResource> dxgiRes;
-            HANDLE sharedHandle = nullptr;
-            if (FAILED(srcSharedTex_.As(&dxgiRes)) ||
-                FAILED(dxgiRes->GetSharedHandle(&sharedHandle)) || sharedHandle == nullptr) {
-                srcSharedTex_.Reset();
-                return core::makeError(core::ErrorCode::EncoderError,
-                                       "Failed to export DXGI shared handle for hybrid NVENC");
+
+            // Path B (guaranteed fallback): If vendor KMDs reject D3D11 cross-adapter NT handles
+            // (common on some AMD iGPU <-> NVIDIA dGPU drivers), transfer cleanly through a single
+            // pre-allocated staging texture -> UpdateSubresource onto a reusable NVIDIA texture.
+            if (bridgeMode_ == CrossAdapterBridgeMode::None) {
+                D3D11_TEXTURE2D_DESC stgDesc{};
+                stgDesc.Width = srcDesc.Width;
+                stgDesc.Height = srcDesc.Height;
+                stgDesc.MipLevels = 1U;
+                stgDesc.ArraySize = 1U;
+                stgDesc.Format = srcDesc.Format;
+                stgDesc.SampleDesc.Count = 1U;
+                stgDesc.Usage = D3D11_USAGE_STAGING;
+                stgDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+                D3D11_TEXTURE2D_DESC nvDesc{};
+                nvDesc.Width = srcDesc.Width;
+                nvDesc.Height = srcDesc.Height;
+                nvDesc.MipLevels = 1U;
+                nvDesc.ArraySize = 1U;
+                nvDesc.Format = srcDesc.Format;
+                nvDesc.SampleDesc.Count = 1U;
+                nvDesc.Usage = D3D11_USAGE_DEFAULT;
+                nvDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+                if (FAILED(
+                        sourceD3d11Device_->CreateTexture2D(&stgDesc, nullptr, &srcStagingTex_)) ||
+                    !srcStagingTex_ ||
+                    FAILED(d3d11Device_->CreateTexture2D(&nvDesc, nullptr, &nvSharedTex_)) ||
+                    !nvSharedTex_) {
+                    srcStagingTex_.Reset();
+                    nvSharedTex_.Reset();
+                    return core::makeError(
+                        core::ErrorCode::EncoderError,
+                        "Failed to allocate cross-adapter fallback bridge textures");
+                }
+                bridgeMode_ = CrossAdapterBridgeMode::StagingCopyFallback;
+                RP_LOG_INFO(core::LogCategory::Encode,
+                            "Cross-adapter D3D11 NT sharing unavailable between iGPU/dGPU; using "
+                            "pre-allocated staging PCIe transfer bridge ({}x{})",
+                            srcDesc.Width, srcDesc.Height);
             }
-            if (FAILED(
-                    d3d11Device_->OpenSharedResource(sharedHandle, IID_PPV_ARGS(&nvSharedTex_))) ||
-                !nvSharedTex_) {
-                srcSharedTex_.Reset();
-                return core::makeError(core::ErrorCode::EncoderError,
-                                       "Failed to open DXGI shared texture on NVIDIA D3D11 device");
-            }
+
             sharedWidth_ = srcDesc.Width;
             sharedHeight_ = srcDesc.Height;
             sharedFormat_ = srcDesc.Format;
         }
 
-        if (srcDesc.ArraySize > 1U) {
-            sourceD3d11Context_->CopySubresourceRegion(srcSharedTex_.Get(), 0U, 0U, 0U, 0U, srcTex,
-                                                       srcSurface.subresourceIndex, nullptr);
+        if (bridgeMode_ == CrossAdapterBridgeMode::StagingCopyFallback) {
+            if (srcDesc.ArraySize > 1U) {
+                sourceD3d11Context_->CopySubresourceRegion(srcStagingTex_.Get(), 0U, 0U, 0U, 0U,
+                                                           srcTex, srcSurface.subresourceIndex,
+                                                           nullptr);
+            } else {
+                sourceD3d11Context_->CopyResource(srcStagingTex_.Get(), srcTex);
+            }
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(sourceD3d11Context_->Map(srcStagingTex_.Get(), 0U, D3D11_MAP_READ, 0U,
+                                                &mapped))) {
+                return core::makeError(core::ErrorCode::EncoderError,
+                                       "Failed to Map source capture staging surface");
+            }
+            nvD3d11Context_->UpdateSubresource(nvSharedTex_.Get(), 0U, nullptr, mapped.pData,
+                                               mapped.RowPitch, 0U);
+            sourceD3d11Context_->Unmap(srcStagingTex_.Get(), 0U);
+            nvD3d11Context_->Flush();
         } else {
-            sourceD3d11Context_->CopyResource(srcSharedTex_.Get(), srcTex);
+            if (bridgeMode_ == CrossAdapterBridgeMode::NtSharedKeyedMutex && srcKeyedMutex_) {
+                (void)srcKeyedMutex_->AcquireSync(0ULL, 1000U);
+            }
+            if (srcDesc.ArraySize > 1U) {
+                sourceD3d11Context_->CopySubresourceRegion(srcSharedTex_.Get(), 0U, 0U, 0U, 0U,
+                                                           srcTex, srcSurface.subresourceIndex,
+                                                           nullptr);
+            } else {
+                sourceD3d11Context_->CopyResource(srcSharedTex_.Get(), srcTex);
+            }
+            sourceD3d11Context_->Flush();
+            if (bridgeMode_ == CrossAdapterBridgeMode::NtSharedKeyedMutex && srcKeyedMutex_) {
+                (void)srcKeyedMutex_->ReleaseSync(1ULL);
+                if (nvKeyedMutex_) {
+                    (void)nvKeyedMutex_->AcquireSync(1ULL, 1000U);
+                    // Re-emit immediately onto key 0 after NVENC reads (NVENC reads synchronously
+                    // during Map/Encode before next frame).
+                    (void)nvKeyedMutex_->ReleaseSync(0ULL);
+                }
+            }
         }
-        sourceD3d11Context_->Flush();
 
         core::NativeGpuTextureHandle out = srcSurface;
         out.texture = nvSharedTex_.Get();
@@ -1519,17 +1629,29 @@ private:
         return out;
     }
 
+    enum class CrossAdapterBridgeMode : std::uint8_t {
+        None = 0,
+        NtSharedDirect,
+        NtSharedKeyedMutex,
+        StagingCopyFallback,
+    };
+
     NvencLibrary nvLib_{};
     core::NativeGpuDeviceHandle gpuDevice_{};
     ComPtr<ID3D11Device> d3d11Device_{};
+    ComPtr<ID3D11DeviceContext> nvD3d11Context_{};
     ComPtr<ID3D12Device> d3d12Device_{};
     ComPtr<ID3D11Device> sourceD3d11Device_{};
     ComPtr<ID3D11DeviceContext> sourceD3d11Context_{};
     ComPtr<ID3D11Texture2D> srcSharedTex_{};
     ComPtr<ID3D11Texture2D> nvSharedTex_{};
+    ComPtr<ID3D11Texture2D> srcStagingTex_{};
+    ComPtr<IDXGIKeyedMutex> srcKeyedMutex_{};
+    ComPtr<IDXGIKeyedMutex> nvKeyedMutex_{};
     UINT sharedWidth_{0U};
     UINT sharedHeight_{0U};
     DXGI_FORMAT sharedFormat_{DXGI_FORMAT_UNKNOWN};
+    CrossAdapterBridgeMode bridgeMode_{CrossAdapterBridgeMode::None};
     bool crossAdapterBridge_{false};
 
     void* session_{nullptr};

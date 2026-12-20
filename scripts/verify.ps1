@@ -4,7 +4,14 @@ param(
     [switch]$SkipBenchmarks,
     [switch]$RunClangTidy,
     [string]$VcpkgRoot = $(if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { "C:\vcpkg" }),
-    [string]$VcvarsPath = "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+    [string]$VcvarsPath = $(
+        $candidates = @(
+            "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+            "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat",
+            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+        )
+        ($candidates | Where-Object { Test-Path $_ } | Select-Object -First 1)
+    )
 )
 
 Set-StrictMode -Version Latest
@@ -17,7 +24,11 @@ try {
     Write-Host "=== [1/4] Checking clang-format ===" -ForegroundColor Cyan
     $clangFormat = Get-Command clang-format -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
     if (-not $clangFormat) {
-        $clangFormat = "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang-format.exe"
+        $cfCandidates = @(
+            "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clang-format.exe",
+            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang-format.exe"
+        )
+        $clangFormat = $cfCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     }
     if (-not (Test-Path $clangFormat)) {
         throw "clang-format.exe not found."
@@ -32,8 +43,20 @@ try {
     }
     Write-Host "clang-format: OK ($($sourceFiles.Count) files checked)" -ForegroundColor Green
 
+    function Get-ConfigureArgs([string]$PresetName) {
+        $cachePath = Join-Path $repoRoot "build\$PresetName\CMakeCache.txt"
+        if (Test-Path $cachePath) {
+            $cacheText = Get-Content $cachePath -Raw -ErrorAction SilentlyContinue
+            if ($cacheText -match "spdlog_DIR:PATH=spdlog_DIR-NOTFOUND") {
+                return "--fresh"
+            }
+        }
+        return ""
+    }
+
     Write-Host "`n=== [2/4] Building & Testing windows-msvc-release-lto ===" -ForegroundColor Cyan
-    $relCmd = "`"$VcvarsPath`" && set `"VCPKG_ROOT=$VcpkgRoot`" && cmake --preset windows-msvc-release-lto && cmake --build --preset windows-msvc-release-lto && ctest --preset windows-msvc-release-lto --no-tests=error --output-on-failure"
+    $relExtra = Get-ConfigureArgs "windows-msvc-release-lto"
+    $relCmd = "`"$VcvarsPath`" && set `"VCPKG_ROOT=$VcpkgRoot`" && cmake --preset windows-msvc-release-lto $relExtra && cmake --build --preset windows-msvc-release-lto && ctest --preset windows-msvc-release-lto --no-tests=error --output-on-failure"
     cmd /c $relCmd
     if ($LASTEXITCODE -ne 0) {
         throw "Release LTO build or tests failed (exit $LASTEXITCODE)."
@@ -41,7 +64,8 @@ try {
 
     if (-not $SkipAsan) {
         Write-Host "`n=== [3/4] Building & Testing windows-asan (AddressSanitizer) ===" -ForegroundColor Cyan
-        $asanCmd = "`"$VcvarsPath`" && set `"VCPKG_ROOT=$VcpkgRoot`" && cmake --preset windows-asan && cmake --build --preset windows-asan && ctest --preset windows-asan --no-tests=error --output-on-failure"
+        $asanExtra = Get-ConfigureArgs "windows-asan"
+        $asanCmd = "`"$VcvarsPath`" && set `"VCPKG_ROOT=$VcpkgRoot`" && cmake --preset windows-asan $asanExtra && cmake --build --preset windows-asan && ctest --preset windows-asan --no-tests=error --output-on-failure"
         cmd /c $asanCmd
         if ($LASTEXITCODE -ne 0) {
             throw "AddressSanitizer build or tests failed (exit $LASTEXITCODE)."

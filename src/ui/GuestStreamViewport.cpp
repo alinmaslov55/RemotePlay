@@ -405,6 +405,20 @@ core::Status GuestStreamViewport::initialize(const GuestViewportConfig& config,
         }
     }
 
+    // Immediately submit a pure-black waiting frame (+ same-pass HUD) so DWM never flashes an
+    // uninitialized white swapchain surface before Host frame #1 arrives.
+    if (impl_->renderer) {
+        const bool renderOverlay = impl_->overlay.isInitialized() && impl_->hudVisible;
+        if (renderOverlay) {
+            impl_->overlay.beginFrame();
+            impl_->drawInStreamOverlay();
+        }
+        media::PresentHints hints{};
+        hints.allowTearing = config.allowTearingVrr;
+        hints.renderOverlayHud = renderOverlay;
+        (void)impl_->renderer->presentBlank(hints);
+    }
+
     RP_LOG_INFO(core::LogCategory::Ui,
                 "GuestStreamViewport initialized ({}x{}, mode={}, zero-copy DXGI Flip-Model)",
                 rendCfg.viewportWidth, rendCfg.viewportHeight,

@@ -55,7 +55,7 @@ struct GuestSessionConfig {
     std::uint32_t handshakeTimeoutMs{2000U};
     bool enableHeartbeatMonitor{true};
     std::uint32_t heartbeatDeadTimeoutMs{1500U};
-    std::size_t maxEncodedFrameBytes{8U * 1024U * 1024U}; ///< Supports multi-MiB 4K lossless IDRs
+    std::size_t maxEncodedFrameBytes{16U * 1024U * 1024U}; ///< Supports multi-MiB 4K lossless IDRs
 };
 
 struct GuestSessionStats {

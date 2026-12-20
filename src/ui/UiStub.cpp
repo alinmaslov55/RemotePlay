@@ -428,6 +428,8 @@ struct LiveUiCoordinator {
         if (!connSt.has_value()) {
             sess->stop();
             vp->shutdown();
+            RP_LOG_ERROR(core::LogCategory::Session, "Guest connect failed: {}",
+                         connSt.error().message);
             banner = "Connection failed: " + connSt.error().message;
             bannerError = true;
             return;
@@ -715,6 +717,7 @@ struct LiveUiCoordinator {
                 snapshotDirty.store(true, std::memory_order_release);
             }
             if (nextReject.has_value()) {
+                RP_LOG_ERROR(core::LogCategory::Session, "{}", *nextReject);
                 banner = std::move(*nextReject);
                 bannerError = true;
                 snapshotDirty.store(true, std::memory_order_release);
@@ -727,10 +730,15 @@ struct LiveUiCoordinator {
             if (disconnectViewportRequested.load(std::memory_order_acquire) ||
                 gsState == protocol::SessionState::Terminated ||
                 gsState == protocol::SessionState::Reconnecting) {
-                const bool lost = (gsState == protocol::SessionState::Reconnecting ||
-                                   gsState == protocol::SessionState::Terminated);
-                stopGuestStream(true, lost ? "Session ended by Host or connection lost."
-                                           : "Disconnected from Host.");
+                if (bannerError && !banner.empty()) {
+                    // Preserve detailed rejection/error banner surfaced by callback
+                    stopGuestStream(false, {});
+                } else {
+                    const bool lost = (gsState == protocol::SessionState::Reconnecting ||
+                                       gsState == protocol::SessionState::Terminated);
+                    stopGuestStream(true, lost ? "Session ended by Host or connection lost."
+                                               : "Disconnected from Host.");
+                }
             } else {
                 core::GpuVideoFrame decodedFrame{};
                 bool presented = false;

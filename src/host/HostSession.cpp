@@ -200,6 +200,8 @@ struct HostSession::Impl {
     }
 
     void sendCommitRejection(const std::string& reason) {
+        RP_LOG_ERROR(core::LogCategory::Session, "HostSession rejected/failed pipeline: {}",
+                     reason);
         protocol::NegotiatedConfigCommit reject{};
         reject.sessionId = config.sessionId;
         reject.reconfigureEpoch = reconfigureEpoch + 1U;
@@ -227,7 +229,7 @@ struct HostSession::Impl {
         if (cb) {
             cb(reason);
         }
-        (void)stateMachine.transitionTo(protocol::SessionState::Terminated, reason);
+        resetActiveGuestSessionToListening(reason, false);
     }
 
     [[nodiscard]] core::Status configureMediaPipeline(const media::NegotiatedPipelineConfig& cfg) {
@@ -467,8 +469,9 @@ struct HostSession::Impl {
                             .send(protocol::DataChannelKind::Control,
                                   std::span<const std::byte>(buf.data(), n))
                             .has_value()) {
-            (void)stateMachine.transitionTo(protocol::SessionState::Terminated,
-                                            "Failed to transmit NegotiatedConfigCommit");
+            RP_LOG_ERROR(core::LogCategory::Session,
+                         "Failed to transmit NegotiatedConfigCommit; resetting session");
+            resetActiveGuestSessionToListening("Failed to transmit NegotiatedConfigCommit", false);
             return;
         }
 
@@ -550,8 +553,7 @@ struct HostSession::Impl {
                 if (auto st = sendHostCapabilitiesOffer(); !st.has_value()) {
                     RP_LOG_ERROR(core::LogCategory::Session,
                                  "Failed to send HostCapabilitiesOffer: {}", st.error().message);
-                    (void)stateMachine.transitionTo(protocol::SessionState::Terminated,
-                                                    st.error().message);
+                    resetActiveGuestSessionToListening(st.error().message, false);
                 }
             }
             break;
@@ -586,13 +588,10 @@ struct HostSession::Impl {
                     return;
                 }
                 if (!ack.ready) {
-                    {
-                        std::lock_guard<std::mutex> lock(stateMutex);
-                        lastExplanation =
-                            "Guest failed to initialize negotiated pipeline: " + ack.errorDetail;
-                    }
-                    (void)stateMachine.transitionTo(protocol::SessionState::Terminated,
-                                                    ack.errorDetail);
+                    const std::string msg =
+                        "Guest failed to initialize negotiated pipeline: " + ack.errorDetail;
+                    RP_LOG_ERROR(core::LogCategory::Session, "{}", msg);
+                    resetActiveGuestSessionToListening(msg, false);
                     return;
                 }
                 if (stateMachine.currentState() == protocol::SessionState::Negotiating) {
@@ -784,8 +783,7 @@ struct HostSession::Impl {
         if (!pcRes.has_value()) {
             ans.accepted = false;
             ans.rejectReason = pcRes.error().message;
-            (void)stateMachine.transitionTo(protocol::SessionState::Terminated,
-                                            pcRes.error().message);
+            resetActiveGuestSessionToListening(pcRes.error().message, false);
             return ans;
         }
 
