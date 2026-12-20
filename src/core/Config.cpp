@@ -219,6 +219,8 @@ std::atomic<std::uint64_t> g_tempFileCounter{0};
         {"lanDiscoveryPort", c.host.lanDiscoveryPort},
         {"allowUnattendedTrusted", c.host.allowUnattendedTrusted},
         {"gameFocusGuard", c.host.gameFocusGuard},
+        {"enableAudioCapture", c.host.enableAudioCapture},
+        {"audioTargetProcessId", c.host.audioTargetProcessId},
         {"killSwitchChord", c.host.killSwitchChord},
     };
 
@@ -329,6 +331,8 @@ std::atomic<std::uint64_t> g_tempFileCounter{0};
         c.host.allowUnattendedTrusted =
             h.value("allowUnattendedTrusted", c.host.allowUnattendedTrusted);
         c.host.gameFocusGuard = h.value("gameFocusGuard", c.host.gameFocusGuard);
+        c.host.enableAudioCapture = h.value("enableAudioCapture", c.host.enableAudioCapture);
+        c.host.audioTargetProcessId = h.value("audioTargetProcessId", c.host.audioTargetProcessId);
         c.host.killSwitchChord = h.value("killSwitchChord", c.host.killSwitchChord);
     }
 

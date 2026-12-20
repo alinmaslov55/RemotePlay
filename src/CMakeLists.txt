@@ -145,6 +145,7 @@ if(WIN32)
         platform/windows/DxgiHdrSwapchainHelper.cpp
         platform/windows/FfmpegHardwareVideoDecoder.cpp
         platform/windows/NvencVideoEncoder.cpp
+        platform/windows/WasapiAudioCapture.cpp
         platform/windows/WindowsEncoderProbe.cpp
         "${RP_GENERATED_SHADER_DIR}/CscToPacked444_1to1_cs.h"
         "${RP_GENERATED_SHADER_DIR}/CscToPacked444_Scaled_cs.h"
@@ -173,7 +174,7 @@ target_link_libraries(
 )
 if(WIN32)
     target_include_directories(rp_media PRIVATE "${RP_GENERATED_SHADER_DIR}")
-    target_link_libraries(rp_media PRIVATE d3d11 dxgi)
+    target_link_libraries(rp_media PRIVATE d3d11 dxgi mmdevapi ole32)
 endif()
 
 # 5. rp_network (depends on: rp_core, rp_protocol, rp_security)

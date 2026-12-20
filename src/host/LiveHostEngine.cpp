@@ -38,6 +38,8 @@ core::Status LiveHostEngine::start(const HostStartOptions& options) {
     sessCfg.requireTrustedOrPairing = config_.requireTrustedOrPairing;
     sessCfg.enablePacketPacing = true;
     sessCfg.enableHeartbeatMonitor = true;
+    sessCfg.enableAudioCapture = options.config.host.enableAudioCapture;
+    sessCfg.audioTargetProcessId = options.config.host.audioTargetProcessId;
 
     HostSessionDependencies deps{};
     deps.hostIdentity = config_.hostIdentity;

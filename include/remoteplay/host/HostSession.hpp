@@ -63,6 +63,8 @@ struct HostSessionConfig {
     bool enablePacketPacing{true};
     bool enableHeartbeatMonitor{true};
     std::uint32_t heartbeatDeadTimeoutMs{1500U};
+    bool enableAudioCapture{true};
+    std::uint32_t audioTargetProcessId{0U};
 };
 
 struct HostSessionStats {

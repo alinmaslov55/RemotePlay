@@ -25,6 +25,8 @@ struct HostConfig {
     std::uint16_t lanDiscoveryPort{48910};
     bool allowUnattendedTrusted{false};
     bool gameFocusGuard{true};
+    bool enableAudioCapture{true};
+    std::uint32_t audioTargetProcessId{0};
     std::string killSwitchChord{"Ctrl+Alt+Shift+Pause"};
 
     [[nodiscard]] bool operator==(const HostConfig&) const = default;

@@ -2,7 +2,7 @@
 
 > **Baseline Architecture Reference:** [RemotePlay_Project_Architecture.md](RemotePlay_Project_Architecture.md)  
 > **Document Type:** Engineering Requirements Analysis & Feature Backlog  
-> **Project Status:** Active (`21 / 54` features implemented — Phase 0 complete (5/5); **Phase 1 complete (16/16)**!)  
+> **Project Status:** Active (`22 / 54` features implemented — Phase 0 complete (5/5); **Phase 1 complete (16/16)**!)  
 > **Primary Platform:** Windows-first (C++20/23, SDL3 + Dear ImGui, Direct3D 11/12, FFmpeg + Direct NVENC), cross-platform-ready interfaces for Linux & macOS
 
 ---
@@ -202,7 +202,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `DEC-002` | 4:4:4 Chroma, 10-Bit Color Depth & HDR10 Passthrough Decode Pipeline | Guest | Phase 1 | P0 | `DEC-001` | `Done` |
 | `DEC-003` | Ultra-Low-Latency Direct3D 11/12 Flip-Model Zero-Copy Renderer | Guest | Phase 1 | P0 | `DEC-001` | `Done` |
 | `DEC-004` | 1:1 Pixel-Perfect Scaling, VRR/Tearing Present & Hardware Cursor Overlay | Guest | Phase 3 | P0 | `DEC-002`, `DEC-003` | `Not Started` |
-| `AUD-001` | Host WASAPI Loopback & Per-Process Low-Latency Audio Capture | Host | Phase 2 | P0 | `FND-002`, `FND-004` | `Not Started` |
+| `AUD-001` | Host WASAPI Loopback & Per-Process Low-Latency Audio Capture | Host | Phase 2 | P0 | `FND-002`, `FND-004` | `Done` |
 | `AUD-002` | Lossless Raw PCM & High-Bitrate Fullband Opus Audio Codec Engine | Shared | Phase 2 | P0 | `FND-002`, `FND-004` | `Not Started` |
 | `AUD-003` | Guest Ultra-Low-Latency WASAPI Audio Renderer & A/V Drift Sync | Guest | Phase 2 | P0 | `AUD-002`, `DEC-003`, `NET-002` | `Not Started` |
 | `AUD-004` | Surround Sound (5.1/7.1) & Optional Bidirectional Voice Channel | Dual-Mode | Phase 7 | P2 | `AUD-001`, `AUD-002`, `AUD-003`, `NET-002` | `Not Started` |
@@ -593,7 +593,7 @@ flowchart TD
 ### Domain `AUD` — Lossless & Ultra-Low-Latency Audio Pipeline
 
 #### `AUD-001` — Host WASAPI Loopback & Per-Process Low-Latency Audio Capture
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Host` | **Phase:** `Phase 2` | **Priority:** `P0`
 - **Dependencies:** `FND-002`, `FND-004`
 - **What Needs to Be Done:**

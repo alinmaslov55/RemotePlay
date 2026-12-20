@@ -5,6 +5,7 @@
 #include "remoteplay/core/StoppableWorker.hpp"
 #include "remoteplay/core/TripleBufferMailbox.hpp"
 #include "remoteplay/core/WaitableSignal.hpp"
+#include "remoteplay/media/AudioCaptureFactory.hpp"
 #include "remoteplay/media/EncoderCapabilityRegistry.hpp"
 #include "remoteplay/media/VideoCaptureFactory.hpp"
 #include "remoteplay/media/VideoEncoderFactory.hpp"
@@ -117,6 +118,7 @@ struct HostSession::Impl {
     bool captureInitialized{false};
     bool cscInitialized{false};
     bool encoderInitialized{false};
+    bool audioInitialized{false};
     bool audioRunning{false};
 
     // Pipeline workers & zero-copy Latest-Frame-Wins handoff
@@ -321,12 +323,19 @@ struct HostSession::Impl {
             mediaSenderInitialized = true;
         }
 
-        // 5. Optional Audio Capture (ready for AUD-001)
+        // 5. Optional Audio Capture (AUD-001)
         if (deps.audioCapture) {
             media::AudioCaptureConfig audCfg{};
             audCfg.profile = cfg.audioProfile;
-            if (auto st = deps.audioCapture->initialize(audCfg); !st.has_value()) {
-                return st;
+            audCfg.targetProcessId = config.audioTargetProcessId;
+            if (auto st = deps.audioCapture->initialize(audCfg); st.has_value()) {
+                audioInitialized = true;
+            } else {
+                audioInitialized = false;
+                RP_LOG_WARN(core::LogCategory::Audio,
+                            "HostSession audio capture unavailable (continuing video-only): {}",
+                            st.error().message);
+                deps.audioCapture.reset();
             }
         }
 
@@ -928,6 +937,7 @@ struct HostSession::Impl {
         if (deps.audioCapture) {
             deps.audioCapture->stop();
             deps.audioCapture.reset();
+            audioInitialized = false;
         }
         if (deps.videoEncoder) {
             deps.videoEncoder->shutdown();
@@ -1040,6 +1050,9 @@ core::Status HostSession::start(const HostSessionConfig& config, HostSessionDepe
     if (!impl_->deps.colorProcessor && impl_->deps.gpuContext &&
         impl_->deps.gpuContext->isInitialized()) {
         impl_->deps.colorProcessor = media::createPlatformGpuColorProcessor();
+    }
+    if (!impl_->deps.audioCapture && impl_->config.enableAudioCapture) {
+        impl_->deps.audioCapture = media::createPlatformAudioCapture();
     }
 
     // Start serialized event coordinator thread
