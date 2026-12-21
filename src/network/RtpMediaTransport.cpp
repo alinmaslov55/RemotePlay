@@ -417,16 +417,29 @@ core::Status MediaTransportSender::sendVideoFrame(const core::EncodedVideoPacket
 }
 
 core::Status MediaTransportSender::sendAudioFrame(const core::AudioFrameView& audio) {
-    if (!impl_ || !impl_->initialized.load(std::memory_order_acquire)) {
-        return core::makeError(core::ErrorCode::NotInitialized,
-                               "MediaTransportSender is not initialized");
-    }
     if (audio.samples.empty()) {
         return core::makeError(core::ErrorCode::InvalidArgument,
                                "AudioFrameView samples must not be empty");
     }
+    core::EncodedAudioPacket pkt{};
+    pkt.payload = audio.samples;
+    pkt.format = audio.format;
+    pkt.sampleFrames = audio.sampleFrames;
+    pkt.captureTimestampUs = audio.captureTimestampUs;
+    return sendAudioPacket(pkt);
+}
 
-    const std::size_t payloadSize = audio.samples.size();
+core::Status MediaTransportSender::sendAudioPacket(const core::EncodedAudioPacket& audio) {
+    if (!impl_ || !impl_->initialized.load(std::memory_order_acquire)) {
+        return core::makeError(core::ErrorCode::NotInitialized,
+                               "MediaTransportSender is not initialized");
+    }
+    if (audio.payload.empty()) {
+        return core::makeError(core::ErrorCode::InvalidArgument,
+                               "EncodedAudioPacket payload must not be empty");
+    }
+
+    const std::size_t payloadSize = audio.payload.size();
     const std::size_t shardCap = impl_->maxPayloadPerShard;
     const std::uint32_t k = static_cast<std::uint32_t>((payloadSize + shardCap - 1U) / shardCap);
     if (k > protocol::kMaxFecDataShards) {
@@ -435,8 +448,12 @@ core::Status MediaTransportSender::sendAudioFrame(const core::AudioFrameView& au
     }
 
     const std::uint32_t frameId = impl_->nextAudioFrameId++;
-    const std::uint32_t rtpTs = static_cast<std::uint32_t>(
-        (audio.captureTimestampUs > 0 ? audio.captureTimestampUs : core::nowUs()) * 48LL / 1000LL);
+    const std::int64_t tsUs =
+        (audio.captureTimestampUs > 0 ? audio.captureTimestampUs : core::nowUs());
+    const std::uint32_t rtpTs = static_cast<std::uint32_t>((tsUs * 48LL) / 1000LL);
+    const std::uint8_t fmtBits =
+        static_cast<std::uint8_t>((static_cast<std::uint8_t>(audio.format.sampleFormat) & 0x03U)
+                                  << protocol::kMediaAudioFormatShift);
     std::size_t offset = 0U;
 
     for (std::uint32_t s = 0U; s < k; ++s) {
@@ -448,7 +465,7 @@ core::Status MediaTransportSender::sendAudioFrame(const core::AudioFrameView& au
         }
 
         const std::uint16_t seq = impl_->nextAudioSeq++;
-        std::uint8_t flags = protocol::kMediaFlagAudio;
+        std::uint8_t flags = protocol::kMediaFlagAudio | protocol::kMediaAudioMetaPresent | fmtBits;
         if (s + 1U == k) {
             flags |= protocol::kMediaFlagEndOfFrame;
         }
@@ -474,7 +491,7 @@ core::Status MediaTransportSender::sendAudioFrame(const core::AudioFrameView& au
 
         (void)protocol::serializeMediaPacketHeader(pktBuf.writableSpan(), rtp, sub);
         std::memcpy(pktBuf.data() + protocol::kMediaPacketHeaderBytes,
-                    audio.samples.data() + offset, thisLen);
+                    audio.payload.data() + offset, thisLen);
         pktBuf.setSize(protocol::kMediaPacketHeaderBytes + thisLen);
         offset += thisLen;
 
@@ -645,6 +662,7 @@ struct MediaTransportReceiver::Impl {
         bool delivered{false};
         std::uint32_t frameId{0};
         std::uint8_t codecId{0};
+        std::uint8_t subFlags{0};
         std::uint16_t totalBlocks{0};
         std::uint16_t completedBlocks{0};
         std::uint32_t rtpTimestamp{0};
@@ -669,6 +687,7 @@ struct MediaTransportReceiver::Impl {
             delivered = false;
             frameId = id;
             codecId = codec;
+            subFlags = 0U;
             totalBlocks = numBlocks;
             completedBlocks = 0U;
             rtpTimestamp = ts;
@@ -885,6 +904,16 @@ struct MediaTransportReceiver::Impl {
                 core::AudioFrameView view{};
                 view.samples = std::span<const std::byte>(slot.linearOut.data(), outOffset);
                 view.format.codec = static_cast<core::AudioCodec>(slot.codecId);
+                if ((slot.subFlags & protocol::kMediaAudioMetaPresent) != 0U) {
+                    const auto fmtRaw = static_cast<std::uint8_t>(
+                        (slot.subFlags & protocol::kMediaAudioFormatMask) >>
+                        protocol::kMediaAudioFormatShift);
+                    if (fmtRaw <= static_cast<std::uint8_t>(core::AudioSampleFormat::Float32)) {
+                        view.format.sampleFormat = static_cast<core::AudioSampleFormat>(fmtRaw);
+                    }
+                }
+                view.captureTimestampUs =
+                    (static_cast<std::int64_t>(slot.rtpTimestamp) * 1000LL) / 48LL;
                 onAudioFrame(view);
             }
         } else {
@@ -1065,6 +1094,9 @@ void MediaTransportReceiver::onIncomingPacket(std::span<const std::byte> rtpPack
                                                       isIdr, sub.codecId, rtp.timestamp, tStartUs);
     if (slot == nullptr || slot->delivered) {
         return;
+    }
+    if (isAudio) {
+        slot->subFlags = sub.flags;
     }
     slot->lastPacketArrivalUs = tStartUs;
 

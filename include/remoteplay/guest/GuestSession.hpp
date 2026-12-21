@@ -5,6 +5,7 @@
 #include "remoteplay/core/MediaTypes.hpp"
 #include "remoteplay/core/NativeHandles.hpp"
 #include "remoteplay/media/GpuContext.hpp"
+#include "remoteplay/media/IAudioDecoder.hpp"
 #include "remoteplay/media/IAudioRenderer.hpp"
 #include "remoteplay/media/IVideoDecoder.hpp"
 #include "remoteplay/media/IVideoRenderer.hpp"
@@ -28,6 +29,7 @@ struct GuestSessionDependencies {
     std::unique_ptr<media::IGpuContext> gpuContext{};
     std::unique_ptr<media::IVideoDecoder> videoDecoder{};
     std::unique_ptr<media::IVideoRenderer> videoRenderer{};
+    std::unique_ptr<media::IAudioDecoder> audioDecoder{};
     std::unique_ptr<media::IAudioRenderer> audioRenderer{};
     core::NativeWindowHandle windowHandle{};
     std::optional<media::DisplayOutputInfo> displayOverride{};

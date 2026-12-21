@@ -29,6 +29,11 @@ inline constexpr std::uint8_t kMediaFlagRetransmit = 1U << 2U;
 inline constexpr std::uint8_t kMediaFlagFecParity = 1U << 3U;
 inline constexpr std::uint8_t kMediaFlagAudio = 1U << 4U;
 
+/// Upper flag bits (valid when kMediaFlagAudio is set) preserving AudioSampleFormat across RTP.
+inline constexpr std::uint8_t kMediaAudioFormatShift = 5U;
+inline constexpr std::uint8_t kMediaAudioFormatMask = 0x03U << kMediaAudioFormatShift;
+inline constexpr std::uint8_t kMediaAudioMetaPresent = 1U << 7U;
+
 /// Standard RFC 3550 12-byte RTP header (required by libsrtp for IV & replay protection).
 struct RtpHeader {
     std::uint8_t payloadType{kPtVideoData};

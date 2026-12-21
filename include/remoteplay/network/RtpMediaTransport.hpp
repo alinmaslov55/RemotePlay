@@ -75,6 +75,10 @@ public:
     /// lane.
     [[nodiscard]] core::Status sendAudioFrame(const core::AudioFrameView& audio);
 
+    /// Packetizes an encoded Raw PCM or Opus audio packet and dispatches it on the EF high-priority
+    /// lane.
+    [[nodiscard]] core::Status sendAudioPacket(const core::EncodedAudioPacket& audio);
+
     /// Dispatches a high-priority Input/Control/Rumble datagram preempting queued video bursts.
     [[nodiscard]] core::Status
     sendHighPriorityPacket(std::span<const std::byte> packet,

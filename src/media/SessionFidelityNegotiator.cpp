@@ -348,7 +348,8 @@ diagnoseMissingCapability(const protocol::HostCapabilitiesOffer& host,
 [[nodiscard]] core::AudioProfile negotiateAudio(const protocol::AudioCapabilityWire& hostAudio,
                                                 const protocol::AudioCapabilityWire& guestAudio,
                                                 bool preferLosslessAudio,
-                                                FidelityPreset activePreset) noexcept {
+                                                FidelityPreset activePreset,
+                                                std::uint32_t maxBandwidthKbps) noexcept {
     core::AudioProfile out{};
     const std::uint8_t channels =
         std::max<std::uint8_t>(1U, std::min(hostAudio.maxChannels, guestAudio.maxChannels));
@@ -362,9 +363,10 @@ diagnoseMissingCapability(const protocol::HostCapabilitiesOffer& host,
 
     const bool canRawPcm = hostAudio.supportsRawPcm && guestAudio.supportsRawPcm;
     const bool canOpus = hostAudio.supportsOpus && guestAudio.supportsOpus;
+    const bool wanConstrained = (maxBandwidthKbps > 0U && maxBandwidthKbps < 10000U) ||
+                                (activePreset == FidelityPreset::ConstrainedHighFidelity);
 
-    if (preferLosslessAudio && canRawPcm &&
-        activePreset != FidelityPreset::ConstrainedHighFidelity) {
+    if (preferLosslessAudio && canRawPcm && !wanConstrained) {
         out.codec = core::AudioCodec::RawPcm;
         out.sampleFormat = (hostAudio.supports24Bit && guestAudio.supports24Bit)
                                ? core::AudioSampleFormat::Int24Packed
@@ -376,7 +378,13 @@ diagnoseMissingCapability(const protocol::HostCapabilitiesOffer& host,
     if (canOpus) {
         out.codec = core::AudioCodec::Opus;
         out.sampleFormat = core::AudioSampleFormat::Float32;
-        out.bitrateKbps = (activePreset == FidelityPreset::ConstrainedHighFidelity) ? 320U : 512U;
+        if (maxBandwidthKbps > 0U && maxBandwidthKbps <= 3000U) {
+            out.bitrateKbps = 256U;
+        } else if (wanConstrained) {
+            out.bitrateKbps = 320U;
+        } else {
+            out.bitrateKbps = 512U;
+        }
         return out;
     }
 
@@ -609,7 +617,8 @@ negotiateSessionFidelity(const protocol::HostCapabilitiesOffer& host,
     // Audio Negotiation
     const bool wantLosslessAudio =
         host.policy.preferLosslessAudio && guest.policy.preferLosslessAudio;
-    out.audioProfile = negotiateAudio(host.audio, guest.audio, wantLosslessAudio, out.activePreset);
+    out.audioProfile = negotiateAudio(host.audio, guest.audio, wantLosslessAudio, out.activePreset,
+                                      host.maxBandwidthKbps);
 
     // Explicit human-readable explanation
     std::ostringstream exp;

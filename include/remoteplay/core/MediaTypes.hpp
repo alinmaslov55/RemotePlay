@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace remoteplay::core {
@@ -146,6 +147,28 @@ enum class AudioSampleFormat : std::uint8_t {
     Int24Packed,
     Float32,
 };
+
+[[nodiscard]] constexpr std::size_t audioBytesPerSample(AudioSampleFormat fmt) noexcept {
+    switch (fmt) {
+    case AudioSampleFormat::Int16:
+        return 2U;
+    case AudioSampleFormat::Int24Packed:
+        return 3U;
+    case AudioSampleFormat::Float32:
+        return 4U;
+    }
+    return 4U;
+}
+
+[[nodiscard]] constexpr std::uint32_t audioSamplesPerFrame(std::uint32_t sampleRateHz,
+                                                           std::uint32_t frameDurationUs) noexcept {
+    if (sampleRateHz == 0U || frameDurationUs == 0U) {
+        return 0U;
+    }
+    return static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(sampleRateHz) * static_cast<std::uint64_t>(frameDurationUs)) /
+        1'000'000ULL);
+}
 
 /// Negotiated audio stream profile.
 struct AudioProfile {

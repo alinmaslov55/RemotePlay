@@ -5,6 +5,7 @@
 #include "remoteplay/core/StoppableWorker.hpp"
 #include "remoteplay/core/TripleBufferMailbox.hpp"
 #include "remoteplay/core/WaitableSignal.hpp"
+#include "remoteplay/media/AudioCodecFactory.hpp"
 #include "remoteplay/media/SessionFidelityNegotiator.hpp"
 #include "remoteplay/media/VideoDecoderFactory.hpp"
 #include "remoteplay/media/VideoRendererFactory.hpp"
@@ -90,6 +91,9 @@ struct GuestSession::Impl {
     bool decoderInitialized{false};
     bool rendererInitialized{false};
     bool audioInitialized{false};
+    bool audioDecoderInitialized{false};
+    bool audioDecoderCustom{false};
+    core::AudioProfile activeAudioProfile{};
 
     // Pre-allocated zero-allocation encoded packet ring (MediaReceiver -> DecodeWorker).
     // Guarded by encodedRingMutex so drop-oldest backpressure on RX + consume on DecodeWorker is
@@ -371,7 +375,22 @@ struct GuestSession::Impl {
             }
         }
 
-        // 3. Optional Audio Renderer (AUD-003 hook)
+        // 3. Audio Decoder + Optional Audio Renderer
+        activeAudioProfile = cfg.audioProfile;
+        if (!deps.audioDecoder || (!audioDecoderCustom && deps.audioDecoder->capabilities().codec !=
+                                                              cfg.audioProfile.codec)) {
+            if (deps.audioDecoder) {
+                deps.audioDecoder->shutdown();
+            }
+            deps.audioDecoder = media::createAudioDecoder(cfg.audioProfile.codec);
+            audioDecoderInitialized = false;
+        }
+        if (deps.audioDecoder) {
+            if (auto decSt = deps.audioDecoder->initialize(cfg.audioProfile); !decSt.has_value()) {
+                return decSt;
+            }
+            audioDecoderInitialized = true;
+        }
         if (deps.audioRenderer) {
             if (audioInitialized) {
                 deps.audioRenderer->shutdown();
@@ -399,7 +418,29 @@ struct GuestSession::Impl {
                     if (!streamingActive.load(std::memory_order_acquire)) {
                         return;
                     }
-                    if (deps.audioRenderer && audioInitialized) {
+                    if (deps.audioDecoder && audioDecoderInitialized) {
+                        core::EncodedAudioPacket encPkt{};
+                        encPkt.payload = audio.samples;
+                        encPkt.format = activeAudioProfile;
+                        encPkt.format.codec = audio.format.codec;
+                        if (audio.format.codec == core::AudioCodec::RawPcm) {
+                            encPkt.format.sampleFormat = audio.format.sampleFormat;
+                            encPkt.sampleFrames = 0U;
+                        } else {
+                            encPkt.sampleFrames = core::audioSamplesPerFrame(
+                                encPkt.format.sampleRateHz, encPkt.format.frameDurationUs);
+                        }
+                        encPkt.captureTimestampUs = audio.captureTimestampUs;
+                        (void)deps.audioDecoder->decode(
+                            encPkt, [this](const core::AudioFrameView& decoded) {
+                                if (deps.audioRenderer && audioInitialized) {
+                                    if (deps.audioRenderer->submitFrame(decoded).has_value()) {
+                                        audioFramesRendered.fetch_add(1U,
+                                                                      std::memory_order_relaxed);
+                                    }
+                                }
+                            });
+                    } else if (deps.audioRenderer && audioInitialized) {
                         if (deps.audioRenderer->submitFrame(audio).has_value()) {
                             audioFramesRendered.fetch_add(1U, std::memory_order_relaxed);
                         }
@@ -576,6 +617,7 @@ struct GuestSession::Impl {
         stopping.store(false, std::memory_order_release);
         config = cfg;
         deps = std::move(inDeps);
+        audioDecoderCustom = (deps.audioDecoder != nullptr);
         initEncodedRing(config.maxEncodedFrameBytes);
 
         if (!deps.displayOverride.has_value() && !deps.gpuContext &&
@@ -806,6 +848,11 @@ struct GuestSession::Impl {
             deps.audioRenderer->shutdown();
             deps.audioRenderer.reset();
             audioInitialized = false;
+        }
+        if (deps.audioDecoder) {
+            deps.audioDecoder->shutdown();
+            deps.audioDecoder.reset();
+            audioDecoderInitialized = false;
         }
         if (deps.videoRenderer) {
             deps.videoRenderer->shutdown();

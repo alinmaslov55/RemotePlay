@@ -6,6 +6,7 @@
 #include "remoteplay/core/TripleBufferMailbox.hpp"
 #include "remoteplay/core/WaitableSignal.hpp"
 #include "remoteplay/media/AudioCaptureFactory.hpp"
+#include "remoteplay/media/AudioCodecFactory.hpp"
 #include "remoteplay/media/EncoderCapabilityRegistry.hpp"
 #include "remoteplay/media/VideoCaptureFactory.hpp"
 #include "remoteplay/media/VideoEncoderFactory.hpp"
@@ -119,6 +120,8 @@ struct HostSession::Impl {
     bool cscInitialized{false};
     bool encoderInitialized{false};
     bool audioInitialized{false};
+    bool audioEncoderInitialized{false};
+    bool audioEncoderCustom{false};
     bool audioRunning{false};
 
     // Pipeline workers & zero-copy Latest-Frame-Wins handoff
@@ -323,8 +326,28 @@ struct HostSession::Impl {
             mediaSenderInitialized = true;
         }
 
-        // 5. Optional Audio Capture (AUD-001)
+        // 5. Optional Audio Capture + Audio Codec Engine
         if (deps.audioCapture) {
+            if (!deps.audioEncoder ||
+                (!audioEncoderCustom &&
+                 deps.audioEncoder->capabilities().codec != cfg.audioProfile.codec)) {
+                if (deps.audioEncoder) {
+                    deps.audioEncoder->shutdown();
+                }
+                deps.audioEncoder = media::createAudioEncoder(cfg.audioProfile.codec);
+                audioEncoderInitialized = false;
+            }
+            if (deps.audioEncoder) {
+                if (auto encSt = deps.audioEncoder->initialize(cfg.audioProfile);
+                    !encSt.has_value()) {
+                    audioEncoderInitialized = false;
+                    RP_LOG_WARN(core::LogCategory::Audio,
+                                "HostSession audio encoder init failed: {}", encSt.error().message);
+                } else {
+                    audioEncoderInitialized = true;
+                }
+            }
+
             media::AudioCaptureConfig audCfg{};
             audCfg.profile = cfg.audioProfile;
             audCfg.targetProcessId = config.audioTargetProcessId;
@@ -336,6 +359,11 @@ struct HostSession::Impl {
                             "HostSession audio capture unavailable (continuing video-only): {}",
                             st.error().message);
                 deps.audioCapture.reset();
+                if (deps.audioEncoder) {
+                    deps.audioEncoder->shutdown();
+                    deps.audioEncoder.reset();
+                    audioEncoderInitialized = false;
+                }
             }
         }
 
@@ -349,13 +377,20 @@ struct HostSession::Impl {
         }
         streamingActive.store(true, std::memory_order_release);
 
-        // Optional audio streaming (AUD-001 hook)
+        // Optional audio streaming (encode -> SRTP)
         if (deps.audioCapture && !audioRunning) {
             auto st = deps.audioCapture->start([this](const core::AudioFrameView& audio) {
                 if (!streamingActive.load(std::memory_order_acquire)) {
                     return;
                 }
-                if (mediaSender.sendAudioFrame(audio).has_value()) {
+                if (deps.audioEncoder && audioEncoderInitialized) {
+                    (void)deps.audioEncoder->encode(
+                        audio, [this](const core::EncodedAudioPacket& pkt) {
+                            if (mediaSender.sendAudioPacket(pkt).has_value()) {
+                                audioFramesSent.fetch_add(1U, std::memory_order_relaxed);
+                            }
+                        });
+                } else if (mediaSender.sendAudioFrame(audio).has_value()) {
                     audioFramesSent.fetch_add(1U, std::memory_order_relaxed);
                 }
             });
@@ -939,6 +974,11 @@ struct HostSession::Impl {
             deps.audioCapture.reset();
             audioInitialized = false;
         }
+        if (deps.audioEncoder) {
+            deps.audioEncoder->shutdown();
+            deps.audioEncoder.reset();
+            audioEncoderInitialized = false;
+        }
         if (deps.videoEncoder) {
             deps.videoEncoder->shutdown();
             deps.videoEncoder.reset();
@@ -1003,6 +1043,7 @@ core::Status HostSession::start(const HostSessionConfig& config, HostSessionDepe
         impl_->config.sessionId = generateDefaultSessionId();
     }
     impl_->deps = std::move(deps);
+    impl_->audioEncoderCustom = (impl_->deps.audioEncoder != nullptr);
 
     // Populate platform defaults when injectable mocks were not provided
     if (!impl_->deps.displayOverride.has_value() && !impl_->deps.gpuContext) {

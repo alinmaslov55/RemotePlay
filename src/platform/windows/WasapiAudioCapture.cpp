@@ -2,6 +2,7 @@
 #include "remoteplay/core/Logging.hpp"
 #include "remoteplay/core/ThreadUtils.hpp"
 #include "remoteplay/media/AudioCaptureFactory.hpp"
+#include "remoteplay/media/AudioSampleConverter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -247,29 +248,7 @@ struct SourceWaveInfo {
 }
 
 void writeSampleFromFloat(std::byte* dst, core::AudioSampleFormat outFmt, float sample) noexcept {
-    const float clamped = std::clamp(sample, -1.0F, 1.0F);
-    switch (outFmt) {
-    case core::AudioSampleFormat::Float32: {
-        std::memcpy(dst, &clamped, sizeof(clamped));
-        break;
-    }
-    case core::AudioSampleFormat::Int24Packed: {
-        const double scaled =
-            std::clamp(static_cast<double>(clamped) * 8388607.0, -8388608.0, 8388607.0);
-        const auto v = static_cast<std::int32_t>(std::llround(scaled));
-        const auto u = static_cast<std::uint32_t>(v);
-        dst[0] = static_cast<std::byte>(u & 0xFFU);
-        dst[1] = static_cast<std::byte>((u >> 8U) & 0xFFU);
-        dst[2] = static_cast<std::byte>((u >> 16U) & 0xFFU);
-        break;
-    }
-    case core::AudioSampleFormat::Int16: {
-        const double scaled = std::clamp(static_cast<double>(clamped) * 32767.0, -32768.0, 32767.0);
-        const auto v = static_cast<std::int16_t>(std::llround(scaled));
-        std::memcpy(dst, &v, sizeof(v));
-        break;
-    }
-    }
+    writeAudioSampleFromFloat(dst, outFmt, sample);
 }
 
 class ProcessLoopbackCompletionHandler final

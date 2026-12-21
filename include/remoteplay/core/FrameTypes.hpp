@@ -38,6 +38,17 @@ struct AudioFrameView {
     std::int64_t captureTimestampUs{0};
 };
 
+/// Non-owning view over an encoded audio frame (RawPcm bytes or Opus packet, zero allocation).
+struct EncodedAudioPacket {
+    std::span<const std::byte> payload{};
+    AudioProfile format{};
+    std::uint32_t sampleFrames{0};
+    std::uint64_t frameIndex{0};
+    std::int64_t captureTimestampUs{0};
+    std::int64_t encodeCompleteTimestampUs{0};
+    bool hasFecData{false};
+};
+
 /// Hardware cursor state separated from desktop video for zero-latency Guest cursor rendering
 /// and automatic relative/absolute mouse mode switching.
 struct CursorMetadata {

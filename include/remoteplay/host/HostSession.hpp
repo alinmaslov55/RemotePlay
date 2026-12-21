@@ -6,6 +6,7 @@
 #include "remoteplay/input/IInputInjector.hpp"
 #include "remoteplay/media/GpuContext.hpp"
 #include "remoteplay/media/IAudioCapture.hpp"
+#include "remoteplay/media/IAudioEncoder.hpp"
 #include "remoteplay/media/IGpuColorProcessor.hpp"
 #include "remoteplay/media/IVideoCapture.hpp"
 #include "remoteplay/media/IVideoEncoder.hpp"
@@ -34,6 +35,7 @@ struct HostSessionDependencies {
     std::unique_ptr<media::IGpuColorProcessor> colorProcessor{};
     std::unique_ptr<media::IVideoEncoder> videoEncoder{};
     std::unique_ptr<media::IAudioCapture> audioCapture{};
+    std::unique_ptr<media::IAudioEncoder> audioEncoder{};
     std::unique_ptr<input::IInputInjector> inputInjector{};
     std::optional<media::DisplayOutputInfo> displayOverride{};
     std::optional<media::EncoderCapabilities> encoderCapabilitiesOverride{};

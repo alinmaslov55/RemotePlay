@@ -203,7 +203,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `DEC-003` | Ultra-Low-Latency Direct3D 11/12 Flip-Model Zero-Copy Renderer | Guest | Phase 1 | P0 | `DEC-001` | `Done` |
 | `DEC-004` | 1:1 Pixel-Perfect Scaling, VRR/Tearing Present & Hardware Cursor Overlay | Guest | Phase 3 | P0 | `DEC-002`, `DEC-003` | `Not Started` |
 | `AUD-001` | Host WASAPI Loopback & Per-Process Low-Latency Audio Capture | Host | Phase 2 | P0 | `FND-002`, `FND-004` | `Done` |
-| `AUD-002` | Lossless Raw PCM & High-Bitrate Fullband Opus Audio Codec Engine | Shared | Phase 2 | P0 | `FND-002`, `FND-004` | `Not Started` |
+| `AUD-002` | Lossless Raw PCM & High-Bitrate Fullband Opus Audio Codec Engine | Shared | Phase 2 | P0 | `FND-002`, `FND-004` | `Done` |
 | `AUD-003` | Guest Ultra-Low-Latency WASAPI Audio Renderer & A/V Drift Sync | Guest | Phase 2 | P0 | `AUD-002`, `DEC-003`, `NET-002` | `Not Started` |
 | `AUD-004` | Surround Sound (5.1/7.1) & Optional Bidirectional Voice Channel | Dual-Mode | Phase 7 | P2 | `AUD-001`, `AUD-002`, `AUD-003`, `NET-002` | `Not Started` |
 | `NET-001` | ICE / DTLS / SRTP / SCTP Peer Connection Engine (`libdatachannel`) | Shared | Phase 1 | P0 | `FND-002`, `FND-004` | `Done` |
@@ -605,7 +605,7 @@ flowchart TD
   - Recovers automatically within `< 300 ms` if Host switches headphones/speakers mid-session.
 
 #### `AUD-002` — Lossless Raw PCM & High-Bitrate Fullband Opus Audio Codec Engine
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Shared` | **Phase:** `Phase 2` | **Priority:** `P0`
 - **Dependencies:** `FND-002`, `FND-004`
 - **What Needs to Be Done:**

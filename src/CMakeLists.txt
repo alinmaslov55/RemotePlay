@@ -76,9 +76,13 @@ endif()
 # 4. rp_media (depends on: rp_core)
 set(
     RP_MEDIA_SOURCES
+    media/AudioCodecFactory.cpp
+    media/AudioSampleConverter.cpp
     media/BitstreamMetadata.cpp
     media/FidelityProfiles.cpp
     media/MediaStub.cpp
+    media/OpusAudioCodec.cpp
+    media/RawPcmAudioCodec.cpp
     media/SessionFidelityNegotiator.cpp
 )
 set(RP_GENERATED_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_shaders")

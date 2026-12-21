@@ -1,6 +1,7 @@
 set(
     RP_TEST_SOURCES
     application_controller_test.cpp
+    audio_codec_engine_test.cpp
     cli_options_test.cpp
     concurrency_test.cpp
     config_test.cpp
