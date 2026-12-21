@@ -37,6 +37,7 @@ if(WIN32)
         phase1_5_hardening_test.cpp
         ui_shell_test.cpp
         wasapi_audio_capture_test.cpp
+        wasapi_audio_renderer_test.cpp
     )
 endif()
 

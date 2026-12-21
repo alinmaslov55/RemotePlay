@@ -398,6 +398,8 @@ struct LiveUiCoordinator {
         gsCfg.guestDeviceName = controller.appConfig().deviceName;
         gsCfg.qualityPolicy = controller.appConfig().quality;
         gsCfg.udpBeaconPort = controller.appConfig().host.lanDiscoveryPort;
+        gsCfg.enableAudioPlayback = controller.appConfig().guest.enableAudioPlayback;
+        gsCfg.audioExclusiveMode = controller.appConfig().guest.audioExclusiveMode;
 
         guest::GuestSessionDependencies gsDeps{};
         gsDeps.guestIdentity = context.localDeviceIdentity;

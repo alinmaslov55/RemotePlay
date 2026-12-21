@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -52,6 +53,25 @@ struct MediaTransportSender::Impl {
     std::uint16_t nextAudioSeq{1U};
     std::uint32_t nextVideoFrameId{1U};
     std::uint32_t nextAudioFrameId{1U};
+    std::atomic<std::int64_t> epochBaseUs{std::numeric_limits<std::int64_t>::min()};
+
+    [[nodiscard]] std::uint32_t toRelativeRtpTimestamp(std::int64_t captureTsUs,
+                                                       std::int64_t clockHz) noexcept {
+        constexpr std::int64_t kUnset = std::numeric_limits<std::int64_t>::min();
+        std::int64_t base = epochBaseUs.load(std::memory_order_acquire);
+        if (base == kUnset) {
+            const std::int64_t candidate = captureTsUs - 1'000'000LL;
+            std::int64_t expected = kUnset;
+            if (epochBaseUs.compare_exchange_strong(expected, candidate,
+                                                    std::memory_order_acq_rel)) {
+                base = candidate;
+            } else {
+                base = expected;
+            }
+        }
+        const std::int64_t relUs = std::max<std::int64_t>(0, captureTsUs - base);
+        return static_cast<std::uint32_t>((relUs * clockHz) / 1000LL);
+    }
 
     // Pre-allocated zero-alloc scratch storage for Cauchy RS encoding
     std::array<std::byte, protocol::kMaxShardPayloadBytes> paddedTailScratch{};
@@ -160,6 +180,7 @@ core::Status MediaTransportSender::initialize(const MediaTransportSenderConfig& 
     impl_->nextAudioSeq = 1U;
     impl_->nextVideoFrameId = 1U;
     impl_->nextAudioFrameId = 1U;
+    impl_->epochBaseUs.store(std::numeric_limits<std::int64_t>::min(), std::memory_order_release);
     impl_->lossOverride.store(-1.0, std::memory_order_relaxed);
 
     auto pacerStatus = impl_->pacer.start(config.pacer, impl_->sink);
@@ -227,8 +248,9 @@ core::Status MediaTransportSender::sendVideoFrame(const core::EncodedVideoPacket
     const std::uint32_t frameId = (frame.frameIndex > 0U)
                                       ? static_cast<std::uint32_t>(frame.frameIndex)
                                       : impl_->nextVideoFrameId++;
-    const std::uint32_t rtpTs = static_cast<std::uint32_t>(
-        (frame.captureTimestampUs > 0 ? frame.captureTimestampUs : tStartUs) * 90LL / 1000LL);
+    const std::int64_t srcTsUs =
+        (frame.captureTimestampUs > 0 ? frame.captureTimestampUs : tStartUs);
+    const std::uint32_t rtpTs = impl_->toRelativeRtpTimestamp(srcTsUs, 90LL);
 
     const double overrideLoss = impl_->lossOverride.load(std::memory_order_acquire);
     const double observedLoss =
@@ -450,7 +472,7 @@ core::Status MediaTransportSender::sendAudioPacket(const core::EncodedAudioPacke
     const std::uint32_t frameId = impl_->nextAudioFrameId++;
     const std::int64_t tsUs =
         (audio.captureTimestampUs > 0 ? audio.captureTimestampUs : core::nowUs());
-    const std::uint32_t rtpTs = static_cast<std::uint32_t>((tsUs * 48LL) / 1000LL);
+    const std::uint32_t rtpTs = impl_->toRelativeRtpTimestamp(tsUs, 48LL);
     const std::uint8_t fmtBits =
         static_cast<std::uint8_t>((static_cast<std::uint8_t>(audio.format.sampleFormat) & 0x03U)
                                   << protocol::kMediaAudioFormatShift);
@@ -722,8 +744,35 @@ struct MediaTransportReceiver::Impl {
     std::array<std::span<std::byte>, protocol::kMaxFecTotalShards> rsShardViews{};
     std::array<std::byte, 64> feedbackScratch{};
 
+    struct RtpTimestampUnwrapper {
+        bool initialized{false};
+        std::uint32_t lastRtpTs{0U};
+        std::int64_t unwrappedTicks{0};
+
+        [[nodiscard]] std::int64_t unwrapToUs(std::uint32_t rtpTs, std::int64_t clockHz) noexcept {
+            if (!initialized) {
+                initialized = true;
+                lastRtpTs = rtpTs;
+                unwrappedTicks = static_cast<std::int64_t>(rtpTs);
+            } else {
+                const auto delta = static_cast<std::int32_t>(rtpTs - lastRtpTs);
+                lastRtpTs = rtpTs;
+                unwrappedTicks += static_cast<std::int64_t>(delta);
+            }
+            return (unwrappedTicks * 1'000'000LL) / clockHz;
+        }
+
+        void reset() noexcept {
+            initialized = false;
+            lastRtpTs = 0U;
+            unwrappedTicks = 0;
+        }
+    };
+
     bool hasLastDeliveredVideo{false};
     std::uint32_t lastDeliveredVideoFrameId{0};
+    RtpTimestampUnwrapper videoTsUnwrapper{};
+    RtpTimestampUnwrapper audioTsUnwrapper{};
     bool hasLastSeq{false};
     std::uint16_t highestVideoSeq{0};
     std::uint16_t feedbackSeq{1U};
@@ -912,8 +961,7 @@ struct MediaTransportReceiver::Impl {
                         view.format.sampleFormat = static_cast<core::AudioSampleFormat>(fmtRaw);
                     }
                 }
-                view.captureTimestampUs =
-                    (static_cast<std::int64_t>(slot.rtpTimestamp) * 1000LL) / 48LL;
+                view.captureTimestampUs = audioTsUnwrapper.unwrapToUs(slot.rtpTimestamp, 48'000LL);
                 onAudioFrame(view);
             }
         } else {
@@ -927,6 +975,7 @@ struct MediaTransportReceiver::Impl {
                 pkt.payload = std::span<const std::byte>(slot.linearOut.data(), outOffset);
                 pkt.codec = static_cast<core::VideoCodec>(slot.codecId);
                 pkt.frameIndex = slot.frameId;
+                pkt.captureTimestampUs = videoTsUnwrapper.unwrapToUs(slot.rtpTimestamp, 90'000LL);
                 pkt.isIdr = slot.isIdr;
                 onVideoFrame(pkt);
             }
@@ -989,6 +1038,8 @@ core::Status MediaTransportReceiver::initialize(const MediaTransportReceiverConf
             slot.linearOut.resize(linearBytes);
         }
 
+        impl_->videoTsUnwrapper.reset();
+        impl_->audioTsUnwrapper.reset();
         impl_->initialized.store(true, std::memory_order_release);
     }
     return {};

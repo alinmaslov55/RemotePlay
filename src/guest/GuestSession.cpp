@@ -6,6 +6,7 @@
 #include "remoteplay/core/TripleBufferMailbox.hpp"
 #include "remoteplay/core/WaitableSignal.hpp"
 #include "remoteplay/media/AudioCodecFactory.hpp"
+#include "remoteplay/media/AudioRendererFactory.hpp"
 #include "remoteplay/media/SessionFidelityNegotiator.hpp"
 #include "remoteplay/media/VideoDecoderFactory.hpp"
 #include "remoteplay/media/VideoRendererFactory.hpp"
@@ -309,6 +310,10 @@ struct GuestSession::Impl {
                 auto presSt = deps.videoRenderer->present(frame, hints);
                 if (presSt.has_value()) {
                     framesPresented.fetch_add(1U, std::memory_order_relaxed);
+                    if (deps.audioRenderer && audioInitialized && frame.captureTimestampUs > 0) {
+                        deps.audioRenderer->notifyVideoPresentation(frame.captureTimestampUs,
+                                                                    core::nowUs());
+                    }
                 } else {
                     RP_LOG_WARN(core::LogCategory::Render, "Guest present error: {}",
                                 presSt.error().message);
@@ -396,11 +401,17 @@ struct GuestSession::Impl {
                 deps.audioRenderer->shutdown();
                 audioInitialized = false;
             }
-            if (auto st = deps.audioRenderer->initialize(cfg.audioProfile, false);
-                !st.has_value()) {
-                return st;
+            if (auto st =
+                    deps.audioRenderer->initialize(cfg.audioProfile, config.audioExclusiveMode);
+                st.has_value()) {
+                audioInitialized = true;
+            } else {
+                audioInitialized = false;
+                RP_LOG_WARN(core::LogCategory::Audio,
+                            "GuestSession audio playback unavailable (continuing video-only): {}",
+                            st.error().message);
+                deps.audioRenderer.reset();
             }
-            audioInitialized = true;
         }
 
         // 4. MediaTransportReceiver (0-RTT Cauchy RS FEC + Fast NACK + RPI/PLI feedback)
@@ -662,6 +673,9 @@ struct GuestSession::Impl {
         if (!deps.externalRenderPull && !deps.videoRenderer && deps.windowHandle.valid() &&
             gpuDev.valid()) {
             deps.videoRenderer = media::createPlatformVideoRenderer();
+        }
+        if (!deps.audioRenderer && config.enableAudioPlayback) {
+            deps.audioRenderer = media::createPlatformAudioRenderer();
         }
 
         return {};
@@ -1064,6 +1078,9 @@ bool GuestSession::tryAcquireLatestDecodedFrame(core::GpuVideoFrame& out) noexce
         return false;
     }
     out = impl_->renderMailbox.readSlot();
+    if (impl_->deps.audioRenderer && impl_->audioInitialized && out.captureTimestampUs > 0) {
+        impl_->deps.audioRenderer->notifyVideoPresentation(out.captureTimestampUs, core::nowUs());
+    }
     return true;
 }
 
@@ -1114,6 +1131,9 @@ GuestSessionStats GuestSession::stats() const {
     s.renderMailboxDrops = impl_->renderMailbox.droppedFrameCount();
     s.activeThreads = activeThreadCount();
     s.activeResources = activeResourceCount();
+    if (impl_->deps.audioRenderer && impl_->audioInitialized) {
+        s.audioRendererStats = impl_->deps.audioRenderer->stats();
+    }
     {
         std::lock_guard<std::mutex> lock(impl_->stateMutex);
         s.lastExplanation = impl_->lastExplanation;

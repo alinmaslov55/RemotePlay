@@ -227,6 +227,8 @@ std::atomic<std::uint64_t> g_tempFileCounter{0};
     j["guest"] = {
         {"startFullscreen", c.guest.startFullscreen},
         {"showTelemetryHud", c.guest.showTelemetryHud},
+        {"enableAudioPlayback", c.guest.enableAudioPlayback},
+        {"audioExclusiveMode", c.guest.audioExclusiveMode},
         {"inputReleaseChord", c.guest.inputReleaseChord},
     };
 
@@ -340,6 +342,8 @@ std::atomic<std::uint64_t> g_tempFileCounter{0};
         const auto& g = j["guest"];
         c.guest.startFullscreen = g.value("startFullscreen", c.guest.startFullscreen);
         c.guest.showTelemetryHud = g.value("showTelemetryHud", c.guest.showTelemetryHud);
+        c.guest.enableAudioPlayback = g.value("enableAudioPlayback", c.guest.enableAudioPlayback);
+        c.guest.audioExclusiveMode = g.value("audioExclusiveMode", c.guest.audioExclusiveMode);
         c.guest.inputReleaseChord = g.value("inputReleaseChord", c.guest.inputReleaseChord);
     }
 

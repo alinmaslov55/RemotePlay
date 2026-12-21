@@ -35,6 +35,8 @@ struct HostConfig {
 struct GuestConfig {
     bool startFullscreen{false};
     bool showTelemetryHud{true};
+    bool enableAudioPlayback{true};
+    bool audioExclusiveMode{false};
     std::string inputReleaseChord{"Ctrl+Alt+Shift+G"};
 
     [[nodiscard]] bool operator==(const GuestConfig&) const = default;

@@ -77,6 +77,7 @@ endif()
 set(
     RP_MEDIA_SOURCES
     media/AudioCodecFactory.cpp
+    media/AudioJitterSyncBuffer.cpp
     media/AudioSampleConverter.cpp
     media/BitstreamMetadata.cpp
     media/FidelityProfiles.cpp
@@ -150,6 +151,7 @@ if(WIN32)
         platform/windows/FfmpegHardwareVideoDecoder.cpp
         platform/windows/NvencVideoEncoder.cpp
         platform/windows/WasapiAudioCapture.cpp
+        platform/windows/WasapiAudioRenderer.cpp
         platform/windows/WindowsEncoderProbe.cpp
         "${RP_GENERATED_SHADER_DIR}/CscToPacked444_1to1_cs.h"
         "${RP_GENERATED_SHADER_DIR}/CscToPacked444_Scaled_cs.h"

@@ -57,6 +57,8 @@ struct GuestSessionConfig {
     std::uint32_t handshakeTimeoutMs{2000U};
     bool enableHeartbeatMonitor{true};
     std::uint32_t heartbeatDeadTimeoutMs{1500U};
+    bool enableAudioPlayback{true};
+    bool audioExclusiveMode{false};
     std::size_t maxEncodedFrameBytes{16U * 1024U * 1024U}; ///< Supports multi-MiB 4K lossless IDRs
 };
 
@@ -70,6 +72,7 @@ struct GuestSessionStats {
     std::uint64_t renderMailboxDrops{0U};
     std::size_t activeThreads{0U};
     std::size_t activeResources{0U};
+    std::optional<media::AudioRendererStats> audioRendererStats{};
     std::string lastExplanation{};
 };
 
