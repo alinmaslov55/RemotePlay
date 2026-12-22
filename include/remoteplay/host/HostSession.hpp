@@ -82,6 +82,11 @@ struct HostSessionStats {
     std::uint64_t framesCaptured{0U};
     std::uint64_t framesEncoded{0U};
     std::uint64_t audioFramesSent{0U};
+    std::uint64_t videoFramesSuppressedByPermission{0U};
+    std::uint64_t audioFramesMutedByPermission{0U};
+    std::uint64_t inputPacketsDroppedByPermission{0U};
+    std::uint32_t activePermissionsMask{0U};
+    std::optional<core::DeviceId> activeGuestDeviceId{};
     std::uint64_t mailboxDroppedFrames{0U};
     std::uint64_t pliCount{0U};
     std::uint64_t rpiCount{0U};
@@ -125,6 +130,12 @@ public:
 
     /// Triggers an immediate IDR keyframe on the active video encoder.
     void requestKeyframe() noexcept;
+
+    /// Live-updates permissions for the active Guest (or specified GuestId) with < 10 ms
+    /// enforcement.
+    void setActiveGuestPermissions(core::PermissionFlags flags);
+    void applyPermissionPreset(security::PermissionPreset preset);
+    void setGuestPermissions(const core::DeviceId& guestId, core::PermissionFlags flags);
 
     /// Gracefully notifies peer (if connected), stops all worker threads, releases GPU/network
     /// resources in strict reverse dependency order, and transitions to Terminated.

@@ -4,6 +4,7 @@
 #include "remoteplay/core/Ids.hpp"
 #include "remoteplay/core/MediaTypes.hpp"
 #include "remoteplay/core/NativeHandles.hpp"
+#include "remoteplay/core/Permissions.hpp"
 #include "remoteplay/media/GpuContext.hpp"
 #include "remoteplay/media/IAudioDecoder.hpp"
 #include "remoteplay/media/IAudioRenderer.hpp"
@@ -88,6 +89,7 @@ public:
     using ConfigCommittedCallback = std::function<void(const protocol::NegotiatedConfigCommit&)>;
     using NegotiationRejectedCallback = std::function<void(std::string_view explanation)>;
     using CursorVisibilityCallback = std::function<void(bool visible)>;
+    using PermissionUpdatedCallback = std::function<void(core::PermissionFlags flags)>;
 
     GuestSession();
     ~GuestSession();
@@ -101,6 +103,7 @@ public:
     void setConfigCommittedCallback(ConfigCommittedCallback callback);
     void setNegotiationRejectedCallback(NegotiationRejectedCallback callback);
     void setCursorVisibilityCallback(CursorVisibilityCallback callback);
+    void setPermissionUpdatedCallback(PermissionUpdatedCallback callback);
 
     /// Discovers a LAN Host automatically via mDNS / UDP multicast (optionally filtering by
     /// `expectedHostDeviceId`), then executes pinned TLS 1.3 + LanDirectOnly handshake and
@@ -150,6 +153,7 @@ public:
 
     [[nodiscard]] protocol::SessionState state() const noexcept;
     [[nodiscard]] std::optional<protocol::NegotiatedConfigCommit> activeCommit() const;
+    [[nodiscard]] core::PermissionFlags grantedPermissions() const noexcept;
     [[nodiscard]] GuestSessionStats stats() const;
     [[nodiscard]] std::size_t activeThreadCount() const noexcept;
     [[nodiscard]] std::size_t activeResourceCount() const noexcept;

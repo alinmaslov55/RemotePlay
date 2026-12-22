@@ -64,12 +64,15 @@ struct UiStateSnapshot {
     std::uint16_t hostSignalingPort{0U};
     bool killSwitchArmed{false};
     std::string activeGuestName{};
+    core::DeviceId activeGuestDeviceId{};
+    std::uint32_t hostActivePermissionsMask{0U};
     std::vector<UiTrustedDeviceEntry> trustedDevices{};
 
     // Guest Mode fields
     std::vector<UiDiscoveredHostEntry> discoveredHosts{};
     std::vector<UiSavedHostEntry> savedHosts{};
     std::string connectedHostName{};
+    std::uint32_t guestGrantedPermissionsMask{0U};
     ViewportDisplayMode preferredViewportMode{ViewportDisplayMode::BorderlessFullscreen};
     ViewportHotkeyConfig viewportHotkeys{};
 
@@ -98,6 +101,7 @@ enum class UiCommandKind : std::uint8_t {
     RegeneratePairingCode,
     InvalidatePairingCode,
     RevokeTrustedDevice,
+    SetGuestPermissions,
     RefreshLanHosts,
     ForgetSavedHost,
     SetViewportDisplayMode,
@@ -121,6 +125,7 @@ struct UiCommand {
     std::string pairingCode{};
     std::string expectedTlsFingerprint{};
     core::AppConfig updatedConfig{};
+    std::uint32_t permissionMask{0U};
     ViewportDisplayMode viewportMode{ViewportDisplayMode::Windowed};
     bool minimizeToTrayOnClose{true};
 };

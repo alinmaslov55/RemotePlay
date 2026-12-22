@@ -420,6 +420,64 @@ struct UnifiedAppShell::Impl {
             }
         }
 
+        // Live Fine-Grained Guest Permissions & Presets
+        ImGui::Spacing();
+        const std::uint32_t activeMask =
+            (snapshot.hostActivePermissionsMask != 0U ||
+             snapshot.sessionState == protocol::SessionState::Streaming)
+                ? snapshot.hostActivePermissionsMask
+                : snapshot.config.host.defaultPermissions.raw();
+        core::PermissionFlags permFlags(activeMask);
+        ImGui::TextColored(toImVec4(pal.accent), "Live Guest Permissions (SEC-004):");
+        auto emitPermUpdate = [&](core::PermissionFlags nextFlags) {
+            UiCommand cmd{};
+            cmd.kind = UiCommandKind::SetGuestPermissions;
+            cmd.targetDeviceId = snapshot.activeGuestDeviceId;
+            cmd.permissionMask = nextFlags.raw();
+            pushCommand(std::move(cmd));
+        };
+        if (ImGui::SmallButton("Co-Op")) {
+            emitPermUpdate(core::PermissionFlags::coOpGaming());
+        }
+        ImGui::SameLine(0.0F, 6.0F);
+        if (ImGui::SmallButton("Full Remote")) {
+            emitPermUpdate(core::PermissionFlags::fullRemoteGaming());
+        }
+        ImGui::SameLine(0.0F, 6.0F);
+        if (ImGui::SmallButton("Spectator")) {
+            emitPermUpdate(core::PermissionFlags::spectatorOnly());
+        }
+        ImGui::SameLine(0.0F, 6.0F);
+        if (ImGui::SmallButton("Remote Admin")) {
+            emitPermUpdate(core::PermissionFlags::remoteAdmin());
+        }
+
+        auto permCheckbox = [&](const char* label, core::Permission p) {
+            bool granted = permFlags.has(p);
+            if (ImGui::Checkbox(label, &granted)) {
+                core::PermissionFlags updated = permFlags;
+                if (granted) {
+                    updated.grant(p);
+                } else {
+                    updated.revoke(p);
+                }
+                emitPermUpdate(updated);
+            }
+        };
+        permCheckbox("ViewScreen", core::Permission::ViewScreen);
+        ImGui::SameLine(0.0F, 8.0F);
+        permCheckbox("Audio", core::Permission::Audio);
+        ImGui::SameLine(0.0F, 8.0F);
+        permCheckbox("Keyboard", core::Permission::Keyboard);
+        ImGui::SameLine(0.0F, 8.0F);
+        permCheckbox("Mouse", core::Permission::Mouse);
+        ImGui::SameLine(0.0F, 8.0F);
+        permCheckbox("Gamepad", core::Permission::Gamepad);
+        ImGui::SameLine(0.0F, 8.0F);
+        permCheckbox("Clipboard", core::Permission::Clipboard);
+        ImGui::SameLine(0.0F, 8.0F);
+        permCheckbox("Voice", core::Permission::Voice);
+
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.78F, 0.14F, 0.16F, 1.0F));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90F, 0.20F, 0.22F, 1.0F));

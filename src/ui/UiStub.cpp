@@ -42,6 +42,26 @@ namespace {
            std::to_string(static_cast<unsigned>(vp.colorSpace.bitDepth)) + "-bit " + chromaStr;
 }
 
+[[nodiscard]] std::string formatPermissionsSummary(core::PermissionFlags flags) {
+    std::string out;
+    auto add = [&](core::Permission p, const char* label) {
+        if (flags.has(p)) {
+            if (!out.empty()) {
+                out += " | ";
+            }
+            out += label;
+        }
+    };
+    add(core::Permission::ViewScreen, "Screen");
+    add(core::Permission::Audio, "Audio");
+    add(core::Permission::Keyboard, "KBD");
+    add(core::Permission::Mouse, "Mouse");
+    add(core::Permission::Gamepad, "Pad");
+    add(core::Permission::Clipboard, "Clip");
+    add(core::Permission::Voice, "Voice");
+    return out.empty() ? "None" : out;
+}
+
 struct LiveUiCoordinator {
     session::ApplicationController& controller;
     const core::CliOptions& options;
@@ -79,6 +99,9 @@ struct LiveUiCoordinator {
     std::atomic<bool> disconnectViewportRequested{false};
     std::atomic<bool> pendingHostCursorVisibilityUpdate{false};
     std::atomic<bool> latestHostCursorVisible{true};
+    std::atomic<bool> pendingGuestPermissionUpdate{false};
+    std::atomic<std::uint32_t> latestGuestPermissionsMask{
+        core::PermissionFlags::spectatorOnly().raw()};
 
     // Live FPS calculation for Host / Guest telemetry
     std::int64_t lastStatsSampleUs{0};
@@ -431,9 +454,16 @@ struct LiveUiCoordinator {
         });
         latestHostCursorVisible.store(true, std::memory_order_release);
         pendingHostCursorVisibilityUpdate.store(false, std::memory_order_release);
+        latestGuestPermissionsMask.store(core::PermissionFlags::spectatorOnly().raw(),
+                                         std::memory_order_release);
+        pendingGuestPermissionUpdate.store(false, std::memory_order_release);
         sess->setCursorVisibilityCallback([this](bool visible) {
             latestHostCursorVisible.store(visible, std::memory_order_release);
             pendingHostCursorVisibilityUpdate.store(true, std::memory_order_release);
+        });
+        sess->setPermissionUpdatedCallback([this](core::PermissionFlags flags) {
+            latestGuestPermissionsMask.store(flags.raw(), std::memory_order_release);
+            pendingGuestPermissionUpdate.store(true, std::memory_order_release);
         });
 
         auto connSt = sess->connectDirect(gsCfg, hostAddr, hostPort, expectedTlsFp,
@@ -499,6 +529,10 @@ struct LiveUiCoordinator {
             snap.sessionState = hostSnap.sessionState;
             snap.hostSignalingPort = hostSnap.signalingPort;
             snap.activeGuestName = hostSnap.activeGuestName;
+            if (hostSnap.activeGuestDeviceId.has_value()) {
+                snap.activeGuestDeviceId = *hostSnap.activeGuestDeviceId;
+            }
+            snap.hostActivePermissionsMask = hostSnap.activePermissionsMask;
             snap.activeCodecSummary = hostSnap.activeCodecSummary;
             snap.fidelityExplanation = hostSnap.lastExplanation;
             snap.droppedFrames = hostSnap.droppedFrames;
@@ -509,6 +543,7 @@ struct LiveUiCoordinator {
                 const auto gsStats = guestSession->stats();
                 snap.sessionState = gsStats.state;
                 snap.connectedHostName = connectedHostName;
+                snap.guestGrantedPermissionsMask = guestSession->grantedPermissions().raw();
                 snap.activeCodecSummary = activeGuestCodecSummary;
                 snap.fidelityExplanation = gsStats.lastExplanation;
                 snap.droppedFrames = gsStats.renderMailboxDrops;
@@ -649,6 +684,15 @@ struct LiveUiCoordinator {
             }
             break;
         }
+        case UiCommandKind::SetGuestPermissions: {
+            const core::PermissionFlags updated(cmd.permissionMask);
+            controller.setActiveHostPermissions(updated);
+            if (!cmd.targetDeviceId.isZero()) {
+                controller.setGuestPermissions(cmd.targetDeviceId, updated);
+            }
+            banner = "Updated permissions: " + formatPermissionsSummary(updated);
+            break;
+        }
         case UiCommandKind::RefreshLanHosts: {
             if (controller.currentMode() == session::AppMode::Guest) {
                 if (lanBrowserActive) {
@@ -750,6 +794,14 @@ struct LiveUiCoordinator {
                 viewport->setHostCursorVisible(
                     latestHostCursorVisible.load(std::memory_order_acquire));
             }
+            if (pendingGuestPermissionUpdate.exchange(false, std::memory_order_acq_rel)) {
+                const core::PermissionFlags gFlags(
+                    latestGuestPermissionsMask.load(std::memory_order_acquire));
+                (void)viewport->setViewScreenGranted(gFlags.has(core::Permission::ViewScreen));
+                viewport->setInputPermissions(gFlags.has(core::Permission::Keyboard),
+                                              gFlags.has(core::Permission::Mouse));
+                snapshotDirty.store(true, std::memory_order_release);
+            }
             viewport->tickInputCapture();
 
             const auto gsState = guestSession->state();
@@ -807,12 +859,15 @@ struct LiveUiCoordinator {
                 lastGuestPresentedFrames = guestPresentedCount;
                 liveFps = static_cast<double>(delta) / sec;
 
+                const core::PermissionFlags gFlags(
+                    latestGuestPermissionsMask.load(std::memory_order_acquire));
                 GuestViewportHudInfo hud{};
                 hud.hostName = connectedHostName;
                 hud.codecSummary = activeGuestCodecSummary;
+                hud.permissionsSummary = formatPermissionsSummary(gFlags);
                 hud.fps = liveFps;
                 hud.connected = true;
-                hud.viewScreenGranted = true;
+                hud.viewScreenGranted = gFlags.has(core::Permission::ViewScreen);
                 viewport->setHudInfo(hud);
                 snapshotDirty.store(true, std::memory_order_release);
             } else {

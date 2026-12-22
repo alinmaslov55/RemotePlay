@@ -76,6 +76,8 @@ public:
     [[nodiscard]] bool allowLoopback() const noexcept;
     [[nodiscard]] const core::AppConfig& appConfig() const noexcept;
     void updateAppConfig(core::AppConfig newConfig);
+    void setActiveHostPermissions(core::PermissionFlags flags);
+    void setGuestPermissions(const core::DeviceId& guestId, core::PermissionFlags flags);
     [[nodiscard]] host::HostRuntimeSnapshot hostRuntimeSnapshot() const;
 
 private:

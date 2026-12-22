@@ -42,6 +42,10 @@ public:
     [[nodiscard]] protocol::SessionState sessionState() const noexcept override;
     [[nodiscard]] HostRuntimeSnapshot runtimeSnapshot() const override;
 
+    void setActivePermissions(core::PermissionFlags flags) override;
+    void setGuestPermissions(const core::DeviceId& guestId, core::PermissionFlags flags) override;
+    [[nodiscard]] std::shared_ptr<security::PermissionManager> permissionManager() const noexcept;
+
     [[nodiscard]] std::string tlsFingerprintSha256() const;
 
 private:

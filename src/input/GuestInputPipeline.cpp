@@ -44,6 +44,24 @@ void GuestInputPipeline::setEnabled(bool enabled, std::int64_t nowUs) noexcept {
     updateGrabState(nowUs);
 }
 
+void GuestInputPipeline::setInputPermissions(bool keyboardAllowed, bool mouseAllowed,
+                                             std::int64_t nowUs) noexcept {
+    if (keyboardAllowed_ == keyboardAllowed && mouseAllowed_ == mouseAllowed) {
+        return;
+    }
+    const bool revokedKbd = keyboardAllowed_ && !keyboardAllowed;
+    const bool revokedMouse = mouseAllowed_ && !mouseAllowed;
+    keyboardAllowed_ = keyboardAllowed;
+    mouseAllowed_ = mouseAllowed;
+    if (revokedMouse) {
+        coalescer_.discardPending();
+    }
+    if ((revokedKbd || revokedMouse) && enabled_) {
+        resetAllRemoteState(nowUs);
+    }
+    updateGrabState(nowUs);
+}
+
 void GuestInputPipeline::setViewportFocused(bool focused, std::int64_t nowUs) noexcept {
     if (viewportFocused_ == focused) {
         return;
@@ -118,7 +136,7 @@ void GuestInputPipeline::onKeyEvent(const RawKeyEventInput& ev) noexcept {
     if (!ev.down && consumeSuppressedKeyUp(ev.sdlScancode)) {
         return;
     }
-    if (!enabled_ || !viewportFocused_ || manualReleased_) {
+    if (!enabled_ || !keyboardAllowed_ || !viewportFocused_ || manualReleased_) {
         return;
     }
 
@@ -152,7 +170,7 @@ void GuestInputPipeline::onKeyEvent(const RawKeyEventInput& ev) noexcept {
 
 void GuestInputPipeline::onMouseMotion(const RawMouseMotionInput& ev) noexcept {
     const std::int64_t procStartUs = core::nowUs();
-    if (!enabled_ || !viewportFocused_ || manualReleased_) {
+    if (!enabled_ || !mouseAllowed_ || !viewportFocused_ || manualReleased_) {
         return;
     }
 
@@ -179,7 +197,7 @@ void GuestInputPipeline::onMouseMotion(const RawMouseMotionInput& ev) noexcept {
 
 void GuestInputPipeline::onMouseButton(const RawMouseButtonInput& ev) noexcept {
     const std::int64_t procStartUs = core::nowUs();
-    if (!enabled_ || !viewportFocused_ || manualReleased_) {
+    if (!enabled_ || !mouseAllowed_ || !viewportFocused_ || manualReleased_) {
         return;
     }
 
@@ -215,7 +233,7 @@ void GuestInputPipeline::onMouseButton(const RawMouseButtonInput& ev) noexcept {
 
 void GuestInputPipeline::onMouseWheel(const RawMouseWheelInput& ev) noexcept {
     const std::int64_t procStartUs = core::nowUs();
-    if (!enabled_ || !viewportFocused_ || manualReleased_) {
+    if (!enabled_ || !mouseAllowed_ || !viewportFocused_ || manualReleased_) {
         return;
     }
     if (ev.deltaX == 0 && ev.deltaY == 0) {
@@ -302,9 +320,9 @@ void GuestInputPipeline::updateGrabState(std::int64_t nowUs) noexcept {
     GuestGrabState next{};
     next.manualReleased = manualReleased_;
     if (enabled_ && viewportFocused_ && !manualReleased_) {
-        next.relativeMouse = (nextMode == MouseTrackingMode::Relative);
+        next.relativeMouse = mouseAllowed_ && (nextMode == MouseTrackingMode::Relative);
         next.grabMouse = next.relativeMouse;
-        next.grabKeyboard = config_.grabSystemShortcuts;
+        next.grabKeyboard = keyboardAllowed_ && config_.grabSystemShortcuts;
     }
 
     if (next != currentGrab_) {

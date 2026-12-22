@@ -91,6 +91,7 @@ public:
 
     void setConfig(const GuestInputPipelineConfig& config) noexcept;
     void setEnabled(bool enabled, std::int64_t nowUs) noexcept;
+    void setInputPermissions(bool keyboardAllowed, bool mouseAllowed, std::int64_t nowUs) noexcept;
     void setViewportFocused(bool focused, std::int64_t nowUs) noexcept;
     void setHostCursorVisible(bool visible, std::int64_t nowUs) noexcept;
     void setViewportBounds(float viewportWidth, float viewportHeight,
@@ -148,6 +149,8 @@ private:
     VideoContentRect contentRect_{};
 
     bool enabled_{false};
+    bool keyboardAllowed_{true};
+    bool mouseAllowed_{true};
     bool viewportFocused_{false};
     bool hostCursorVisible_{true};
     bool manualReleased_{false};

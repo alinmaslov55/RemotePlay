@@ -3,6 +3,7 @@
 #include "remoteplay/core/Config.hpp"
 #include "remoteplay/core/Error.hpp"
 #include "remoteplay/core/Ids.hpp"
+#include "remoteplay/core/Permissions.hpp"
 #include "remoteplay/input/IInputInjector.hpp"
 #include "remoteplay/input/IVirtualGamepad.hpp"
 #include "remoteplay/media/IAudioCapture.hpp"
@@ -33,6 +34,8 @@ struct HostRuntimeSnapshot {
     std::uint16_t signalingPort{0U};
     std::string activePairingCode{};
     std::string activeGuestName{};
+    std::optional<core::DeviceId> activeGuestDeviceId{};
+    std::uint32_t activePermissionsMask{0U};
     std::string activeCodecSummary{};
     std::string lastExplanation{};
     std::uint64_t framesCaptured{0U};
@@ -70,6 +73,10 @@ public:
         snap.activePairingCode = std::string(activePairingCode());
         return snap;
     }
+
+    virtual void setActivePermissions(core::PermissionFlags /*flags*/) {}
+    virtual void setGuestPermissions(const core::DeviceId& /*guestId*/,
+                                     core::PermissionFlags /*flags*/) {}
 
 protected:
     IHostEngine() = default;

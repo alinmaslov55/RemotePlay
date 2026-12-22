@@ -217,6 +217,9 @@ struct GuestStreamViewport::Impl {
                             hudInfo.codecSummary.c_str(), hudInfo.fps, hudInfo.rttMs,
                             hudInfo.bitrateKbps);
             }
+            if (!hudInfo.permissionsSummary.empty()) {
+                ImGui::TextDisabled("Permissions: %s", hudInfo.permissionsSummary.c_str());
+            }
             const auto inpStats = inputPipeline.stats();
             const char* inputModeLabel = "ABS Cursor";
             if (cursorLocked) {
@@ -354,6 +357,12 @@ void GuestStreamViewport::setInputSink(InputSendCallback callback) {
 void GuestStreamViewport::setHostCursorVisible(bool visible) noexcept {
     if (impl_->initialized) {
         impl_->inputPipeline.setHostCursorVisible(visible, core::nowUs());
+    }
+}
+
+void GuestStreamViewport::setInputPermissions(bool keyboardAllowed, bool mouseAllowed) noexcept {
+    if (impl_->initialized) {
+        impl_->inputPipeline.setInputPermissions(keyboardAllowed, mouseAllowed, core::nowUs());
     }
 }
 

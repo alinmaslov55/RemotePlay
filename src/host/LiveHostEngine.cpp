@@ -136,7 +136,9 @@ HostRuntimeSnapshot LiveHostEngine::runtimeSnapshot() const {
         const auto st = session_->stats();
         snap.sessionState = st.state;
         snap.signalingPort = session_->signalingPort();
+        snap.activeGuestDeviceId = st.activeGuestDeviceId;
         snap.activeGuestName = st.activeGuestName;
+        snap.activePermissionsMask = st.activePermissionsMask;
         snap.activeCodecSummary = st.activeCodecSummary;
         snap.lastExplanation = st.lastExplanation;
         snap.framesCaptured = st.framesCaptured;
@@ -156,6 +158,26 @@ HostRuntimeSnapshot LiveHostEngine::runtimeSnapshot() const {
 std::string LiveHostEngine::tlsFingerprintSha256() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return session_ ? session_->tlsFingerprintSha256() : std::string{};
+}
+
+void LiveHostEngine::setActivePermissions(core::PermissionFlags flags) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (session_) {
+        session_->setActiveGuestPermissions(flags);
+    }
+}
+
+void LiveHostEngine::setGuestPermissions(const core::DeviceId& guestId,
+                                         core::PermissionFlags flags) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (session_) {
+        session_->setGuestPermissions(guestId, flags);
+    }
+}
+
+std::shared_ptr<security::PermissionManager> LiveHostEngine::permissionManager() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return session_ ? session_->permissionManager() : nullptr;
 }
 
 } // namespace remoteplay::host

@@ -221,7 +221,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `SEC-001` | Cryptographic Device Identity (Ed25519 Keys, Cert Pinning & Keystore) | Shared | Phase 1 | P0 | `FND-002` | `Done` |
 | `SEC-002` | Expiring Pairing Code Flow & Trusted Device Management | Dual-Mode | Phase 1 | P0 | `SEC-001`, `NET-004` | `Done` |
 | `SEC-003` | Explicit Host Session Approval, Mutual Auth & Session Expiration | Dual-Mode | Phase 6 | P0 | `SEC-001`, `SEC-002`, `NET-003` | `Not Started` |
-| `SEC-004` | Host-Enforced Fine-Grained Runtime Permission Engine | Host | Phase 2 | P0 | `FND-002`, `NET-003` | `Not Started` |
+| `SEC-004` | Host-Enforced Fine-Grained Runtime Permission Engine | Host | Phase 2 | P0 | `FND-002`, `NET-003` | `Done` |
 | `SEC-005` | Global Hotkey Emergency Input Kill Switch & Instant Termination | Host | Phase 2 | P0 | `SEC-004`, `FND-003` | `Not Started` |
 | `SES-001` | Dual-Mode Session State Machine & Hardware Codec/Fidelity Negotiation | Dual-Mode | Phase 1 | P0 | `FND-003`, `CAP-001`, `ENC-001`, `DEC-001`, `NET-002`, `NET-003`, `NET-004` | `Done` |
 | `SES-002` | Local Cooperative Gaming Mode (Host P1 + Guest P2 Virtual Slot Routing) | Host | Phase 4 | P0 | `SES-001`, `INP-004`, `INP-005`, `INP-006`, `SEC-004` | `Not Started` |
@@ -842,7 +842,7 @@ flowchart TD
   - Session expiration cleanly terminates stream, revokes tokens, and resets remote inputs automatically.
 
 #### `SEC-004` — Host-Enforced Fine-Grained Runtime Permission Engine
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Host` | **Phase:** `Phase 2` | **Priority:** `P0`
 - **Dependencies:** `FND-002`, `NET-003`
 - **What Needs to Be Done:**

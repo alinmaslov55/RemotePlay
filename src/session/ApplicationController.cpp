@@ -214,6 +214,22 @@ void ApplicationController::updateAppConfig(core::AppConfig newConfig) {
     appConfig_ = std::move(newConfig);
 }
 
+void ApplicationController::setActiveHostPermissions(core::PermissionFlags flags) {
+    std::scoped_lock lock(mutex_);
+    appConfig_.host.defaultPermissions = flags;
+    if (hostEngine_) {
+        hostEngine_->setActivePermissions(flags);
+    }
+}
+
+void ApplicationController::setGuestPermissions(const core::DeviceId& guestId,
+                                                core::PermissionFlags flags) {
+    std::scoped_lock lock(mutex_);
+    if (hostEngine_) {
+        hostEngine_->setGuestPermissions(guestId, flags);
+    }
+}
+
 host::HostRuntimeSnapshot ApplicationController::hostRuntimeSnapshot() const {
     std::scoped_lock lock(mutex_);
     if (!hostEngine_) {

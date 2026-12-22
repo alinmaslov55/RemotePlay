@@ -84,6 +84,7 @@ struct GuestViewportConfig {
 struct GuestViewportHudInfo {
     std::string hostName{};
     std::string codecSummary{};
+    std::string permissionsSummary{};
     double fps{0.0};
     double rttMs{0.0};
     std::uint32_t bitrateKbps{0U};
@@ -123,6 +124,9 @@ public:
 
     /// Updates automatic Relative/Absolute capture mode driven by Host cursor visibility.
     void setHostCursorVisible(bool visible) noexcept;
+
+    /// Synchronizes Guest-side input capture & cursor grab with Host KBM grants.
+    void setInputPermissions(bool keyboardAllowed, bool mouseAllowed) noexcept;
 
     /// Flushes coalesced 1 ms relative mouse motion and periodic InputStateSync packets.
     void tickInputCapture() noexcept;

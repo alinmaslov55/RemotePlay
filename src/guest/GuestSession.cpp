@@ -78,6 +78,11 @@ struct GuestSession::Impl {
     ConfigCommittedCallback onCommittedCb{};
     NegotiationRejectedCallback onRejectedCb{};
     CursorVisibilityCallback onCursorVisibilityCb{};
+    PermissionUpdatedCallback onPermissionUpdatedCb{};
+    std::atomic<std::uint32_t> grantedPermissionsMask_{
+        core::PermissionFlags::spectatorOnly().raw()};
+    std::atomic<bool> hasPermissionUpdate_{false};
+    std::uint32_t lastPermissionEpoch_{0U};
 
     // Snapshot guard
     mutable std::mutex stateMutex{};
@@ -184,6 +189,11 @@ struct GuestSession::Impl {
 
     void onReassembledVideoFrame(const core::EncodedVideoPacket& frame) {
         if (!streamingActive.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (hasPermissionUpdate_.load(std::memory_order_acquire) &&
+            !core::PermissionFlags(grantedPermissionsMask_.load(std::memory_order_acquire))
+                 .has(core::Permission::ViewScreen)) {
             return;
         }
         videoPacketsReceived.fetch_add(1U, std::memory_order_relaxed);
@@ -428,6 +438,12 @@ struct GuestSession::Impl {
                 [this](const core::EncodedVideoPacket& frame) { onReassembledVideoFrame(frame); },
                 [this](const core::AudioFrameView& audio) {
                     if (!streamingActive.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    if (hasPermissionUpdate_.load(std::memory_order_acquire) &&
+                        !core::PermissionFlags(
+                             grantedPermissionsMask_.load(std::memory_order_acquire))
+                             .has(core::Permission::Audio)) {
                         return;
                     }
                     if (deps.audioDecoder && audioDecoderInitialized) {
@@ -756,6 +772,24 @@ struct GuestSession::Impl {
                 cb(msg.visible);
             }
         });
+        dataMux.onPermissionUpdateReceived([this](const protocol::PermissionUpdateMessage& msg) {
+            PermissionUpdatedCallback cb;
+            core::PermissionFlags nextFlags(msg.permissionMask);
+            {
+                std::lock_guard<std::mutex> lock(cbMutex);
+                if (hasPermissionUpdate_.load(std::memory_order_relaxed) &&
+                    msg.epoch < lastPermissionEpoch_) {
+                    return;
+                }
+                lastPermissionEpoch_ = msg.epoch;
+                grantedPermissionsMask_.store(nextFlags.raw(), std::memory_order_release);
+                hasPermissionUpdate_.store(true, std::memory_order_release);
+                cb = onPermissionUpdatedCb;
+            }
+            if (cb) {
+                cb(nextFlags);
+            }
+        });
         dataMux.onDeadPeer([this](network::DeadPeerReason reason) {
             ControlEvent ev{};
             ev.kind = EventKind::DeadPeer;
@@ -925,6 +959,11 @@ void GuestSession::setNegotiationRejectedCallback(NegotiationRejectedCallback ca
 void GuestSession::setCursorVisibilityCallback(CursorVisibilityCallback callback) {
     std::lock_guard<std::mutex> lock(impl_->cbMutex);
     impl_->onCursorVisibilityCb = std::move(callback);
+}
+
+void GuestSession::setPermissionUpdatedCallback(PermissionUpdatedCallback callback) {
+    std::lock_guard<std::mutex> lock(impl_->cbMutex);
+    impl_->onPermissionUpdatedCb = std::move(callback);
 }
 
 core::Status
@@ -1158,6 +1197,13 @@ std::optional<protocol::NegotiatedConfigCommit> GuestSession::activeCommit() con
     }
     std::lock_guard<std::mutex> lock(impl_->stateMutex);
     return impl_->committed;
+}
+
+core::PermissionFlags GuestSession::grantedPermissions() const noexcept {
+    if (!impl_) {
+        return core::PermissionFlags::none();
+    }
+    return core::PermissionFlags(impl_->grantedPermissionsMask_.load(std::memory_order_acquire));
 }
 
 GuestSessionStats GuestSession::stats() const {

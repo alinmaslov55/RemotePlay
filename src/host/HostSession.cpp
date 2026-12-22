@@ -102,6 +102,7 @@ struct HostSession::Impl {
     std::optional<core::DeviceId> activeGuestDeviceId{};
     std::string activeGuestName{};
     std::uint64_t revocationListenerId{0U};
+    std::uint64_t permissionListenerId{0U};
 
     // Callbacks (guarded by cbMutex)
     mutable std::mutex cbMutex{};
@@ -132,6 +133,9 @@ struct HostSession::Impl {
     core::TripleBufferMailbox<core::GpuVideoFrame> captureMailbox{};
     core::WaitableSignal captureSignal{};
     core::StoppableWorker captureWorker{};
+    std::atomic<std::uint64_t> videoFramesSuppressedByPermission{0U};
+    std::atomic<std::uint64_t> audioFramesMutedByPermission{0U};
+    std::atomic<std::uint64_t> inputPacketsDroppedByPermission{0U};
 
     // Input reconciliation & cursor visibility telemetry
     std::mutex inputMutex{};
@@ -141,27 +145,91 @@ struct HostSession::Impl {
     std::uint32_t cursorVisibilitySeq{0U};
 
     void handleIncomingInputBytes(std::span<const std::byte> bytes) {
-        if (!deps.inputInjector || !streamingActive.load(std::memory_order_acquire)) {
+        if (!streamingActive.load(std::memory_order_acquire)) {
             return;
         }
         protocol::InputWirePacket packet{};
         if (!protocol::parseInputPacket(bytes, packet)) {
             return;
         }
-        std::lock_guard<std::mutex> lock(inputMutex);
-        auto& inj = *deps.inputInjector;
+
+        const auto* pm = deps.permissionManager.get();
+        const bool kbdAllowed = (pm == nullptr) || pm->has(core::Permission::Keyboard);
+        const bool mouseAllowed = (pm == nullptr) || pm->has(core::Permission::Mouse);
+        const bool padAllowed = (pm == nullptr) || pm->has(core::Permission::Gamepad);
+
         if (const auto* k = std::get_if<protocol::KeyEventMessage>(&packet)) {
-            inputReconciler.applyKeyEvent(*k, inj);
+            if (!kbdAllowed) {
+                inputPacketsDroppedByPermission.fetch_add(1U, std::memory_order_relaxed);
+                return;
+            }
+            if (!deps.inputInjector) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(inputMutex);
+            inputReconciler.applyKeyEvent(*k, *deps.inputInjector);
         } else if (const auto* rel = std::get_if<protocol::MouseMoveRelMessage>(&packet)) {
-            inputReconciler.applyMouseMoveRel(*rel, inj);
+            if (!mouseAllowed) {
+                inputPacketsDroppedByPermission.fetch_add(1U, std::memory_order_relaxed);
+                return;
+            }
+            if (!deps.inputInjector) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(inputMutex);
+            inputReconciler.applyMouseMoveRel(*rel, *deps.inputInjector);
         } else if (const auto* abs = std::get_if<protocol::MouseMoveAbsMessage>(&packet)) {
-            inputReconciler.applyMouseMoveAbs(*abs, inj);
+            if (!mouseAllowed) {
+                inputPacketsDroppedByPermission.fetch_add(1U, std::memory_order_relaxed);
+                return;
+            }
+            if (!deps.inputInjector) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(inputMutex);
+            inputReconciler.applyMouseMoveAbs(*abs, *deps.inputInjector);
         } else if (const auto* btn = std::get_if<protocol::MouseButtonMessage>(&packet)) {
-            inputReconciler.applyMouseButton(*btn, inj);
+            if (!mouseAllowed) {
+                inputPacketsDroppedByPermission.fetch_add(1U, std::memory_order_relaxed);
+                return;
+            }
+            if (!deps.inputInjector) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(inputMutex);
+            inputReconciler.applyMouseButton(*btn, *deps.inputInjector);
         } else if (const auto* wh = std::get_if<protocol::MouseWheelMessage>(&packet)) {
-            inputReconciler.applyMouseWheel(*wh, inj);
+            if (!mouseAllowed) {
+                inputPacketsDroppedByPermission.fetch_add(1U, std::memory_order_relaxed);
+                return;
+            }
+            if (!deps.inputInjector) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(inputMutex);
+            inputReconciler.applyMouseWheel(*wh, *deps.inputInjector);
         } else if (const auto* sync = std::get_if<protocol::InputStateSyncMessage>(&packet)) {
-            inputReconciler.applyStateSync(*sync, inj, true);
+            if (!kbdAllowed && !mouseAllowed) {
+                inputPacketsDroppedByPermission.fetch_add(1U, std::memory_order_relaxed);
+                return;
+            }
+            if (!deps.inputInjector) {
+                return;
+            }
+            protocol::InputStateSyncMessage filtered = *sync;
+            if (!kbdAllowed) {
+                filtered.keys.clear();
+            }
+            if (!mouseAllowed) {
+                filtered.mouseButtonsMask = 0U;
+            }
+            std::lock_guard<std::mutex> lock(inputMutex);
+            inputReconciler.applyStateSync(filtered, *deps.inputInjector, kbdAllowed);
+        } else if (std::holds_alternative<protocol::GamepadStateMessage>(packet)) {
+            if (!padAllowed) {
+                inputPacketsDroppedByPermission.fetch_add(1U, std::memory_order_relaxed);
+                return;
+            }
         }
     }
     core::StoppableWorker encodeWorker{};
@@ -415,15 +483,31 @@ struct HostSession::Impl {
         lastCursorVisible = true;
         streamingActive.store(true, std::memory_order_release);
 
+        if (deps.permissionManager && dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
+            (void)dataMux.sendPermissionUpdate(deps.permissionManager->snapshot().raw(),
+                                               deps.permissionManager->epoch());
+        }
+
         // Optional audio streaming (encode -> SRTP)
         if (deps.audioCapture && !audioRunning) {
             auto st = deps.audioCapture->start([this](const core::AudioFrameView& audio) {
                 if (!streamingActive.load(std::memory_order_acquire)) {
                     return;
                 }
+                if (deps.permissionManager &&
+                    !deps.permissionManager->has(core::Permission::Audio)) {
+                    audioFramesMutedByPermission.fetch_add(1U, std::memory_order_relaxed);
+                    return;
+                }
                 if (deps.audioEncoder && audioEncoderInitialized) {
                     (void)deps.audioEncoder->encode(
                         audio, [this](const core::EncodedAudioPacket& pkt) {
+                            if (deps.permissionManager &&
+                                !deps.permissionManager->has(core::Permission::Audio)) {
+                                audioFramesMutedByPermission.fetch_add(1U,
+                                                                       std::memory_order_relaxed);
+                                return;
+                            }
                             if (mediaSender.sendAudioPacket(pkt).has_value()) {
                                 audioFramesSent.fetch_add(1U, std::memory_order_relaxed);
                             }
@@ -461,11 +545,18 @@ struct HostSession::Impl {
                 continue;
             }
 
-            (void)captureMailbox.publish(**frameRes);
             const auto cursor = deps.videoCapture->latestCursor();
-            deps.videoCapture->releaseFrame();
-            framesCaptured.fetch_add(1U, std::memory_order_relaxed);
-            captureSignal.notifyOne();
+            const bool viewAllowed = !deps.permissionManager ||
+                                     deps.permissionManager->has(core::Permission::ViewScreen);
+            if (viewAllowed) {
+                (void)captureMailbox.publish(**frameRes);
+                deps.videoCapture->releaseFrame();
+                framesCaptured.fetch_add(1U, std::memory_order_relaxed);
+                captureSignal.notifyOne();
+            } else {
+                deps.videoCapture->releaseFrame();
+                videoFramesSuppressedByPermission.fetch_add(1U, std::memory_order_relaxed);
+            }
 
             if (!hasSentCursorVisibility || cursor.visible != lastCursorVisible) {
                 hasSentCursorVisibility = true;
@@ -482,6 +573,12 @@ struct HostSession::Impl {
             const std::uint32_t epoch = captureSignal.currentEpoch();
             if (!captureMailbox.tryAcquireLatest()) {
                 captureSignal.waitAfter(epoch, st);
+                continue;
+            }
+
+            if (deps.permissionManager &&
+                !deps.permissionManager->has(core::Permission::ViewScreen)) {
+                videoFramesSuppressedByPermission.fetch_add(1U, std::memory_order_relaxed);
                 continue;
             }
 
@@ -508,6 +605,11 @@ struct HostSession::Impl {
             auto encSt = deps.videoEncoder->encode(
                 encodeFrame, hints, [this](const core::EncodedVideoPacket& pkt) {
                     if (!streamingActive.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    if (deps.permissionManager &&
+                        !deps.permissionManager->has(core::Permission::ViewScreen)) {
+                        videoFramesSuppressedByPermission.fetch_add(1U, std::memory_order_relaxed);
                         return;
                     }
                     (void)mediaSender.sendVideoFrame(pkt);
@@ -611,6 +713,9 @@ struct HostSession::Impl {
         channelsOpen.store(false, std::memory_order_release);
         trackOpen.store(false, std::memory_order_release);
         offerSentForSession.store(false, std::memory_order_release);
+        if (deps.permissionManager) {
+            deps.permissionManager->unbindActiveGuest();
+        }
         {
             std::lock_guard<std::mutex> lock(stateMutex);
             activeGuestDeviceId.reset();
@@ -883,6 +988,9 @@ struct HostSession::Impl {
         channelsOpen.store(false, std::memory_order_release);
         trackOpen.store(false, std::memory_order_release);
         offerSentForSession.store(false, std::memory_order_release);
+        if (deps.permissionManager) {
+            deps.permissionManager->unbindActiveGuest();
+        }
 
         pc->onMediaTrack([this](std::shared_ptr<network::MediaTrack> track) {
             track->onRtpPacket([this](std::span<const std::byte> feedbackPkt) {
@@ -951,6 +1059,10 @@ struct HostSession::Impl {
         }
 
         peerConnection = std::move(pc);
+        if (deps.permissionManager) {
+            (void)deps.permissionManager->bindActiveGuest(offer.guestDeviceId,
+                                                          config.initialPermissions);
+        }
         {
             std::lock_guard<std::mutex> lock(stateMutex);
             activeGuestDeviceId = offer.guestDeviceId;
@@ -968,6 +1080,10 @@ struct HostSession::Impl {
         if (deps.trustedDeviceStore && revocationListenerId != 0U) {
             deps.trustedDeviceStore->removeRevocationListener(revocationListenerId);
             revocationListenerId = 0U;
+        }
+        if (deps.permissionManager && permissionListenerId != 0U) {
+            deps.permissionManager->removeChangeListener(permissionListenerId);
+            permissionListenerId = 0U;
         }
 
         // 1. Stop signaling & discovery first so no new incoming offers arrive
@@ -1168,6 +1284,30 @@ core::Status HostSession::start(const HostSessionConfig& config, HostSessionDepe
             std::move(impl_->deps.inputInjector), impl_->deps.permissionManager, std::move(guard));
     }
 
+    if (impl_->deps.permissionManager) {
+        impl_->permissionListenerId = impl_->deps.permissionManager->addChangeListener(
+            [this](core::PermissionFlags prev, core::PermissionFlags curr, std::uint32_t epoch) {
+                const bool lostKbd =
+                    prev.has(core::Permission::Keyboard) && !curr.has(core::Permission::Keyboard);
+                const bool lostMouse =
+                    prev.has(core::Permission::Mouse) && !curr.has(core::Permission::Mouse);
+                if ((lostKbd || lostMouse) && impl_->deps.inputInjector) {
+                    std::lock_guard<std::mutex> lock(impl_->inputMutex);
+                    impl_->inputReconciler.releaseAll(*impl_->deps.inputInjector);
+                }
+                if (!prev.has(core::Permission::ViewScreen) &&
+                    curr.has(core::Permission::ViewScreen)) {
+                    impl_->forceIdrRequested.store(true, std::memory_order_release);
+                    if (impl_->deps.videoEncoder) {
+                        impl_->deps.videoEncoder->requestIdr();
+                    }
+                }
+                if (impl_->dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
+                    (void)impl_->dataMux.sendPermissionUpdate(curr.raw(), epoch);
+                }
+            });
+    }
+
     // Start serialized event coordinator thread
     impl_->eventThread =
         std::jthread([this](std::stop_token st) { impl_->eventLoop(std::move(st)); });
@@ -1260,6 +1400,24 @@ void HostSession::requestKeyframe() noexcept {
     }
 }
 
+void HostSession::setActiveGuestPermissions(core::PermissionFlags flags) {
+    if (impl_ && impl_->deps.permissionManager) {
+        (void)impl_->deps.permissionManager->setPermissions(flags);
+    }
+}
+
+void HostSession::applyPermissionPreset(security::PermissionPreset preset) {
+    if (impl_ && impl_->deps.permissionManager) {
+        (void)impl_->deps.permissionManager->applyPreset(preset);
+    }
+}
+
+void HostSession::setGuestPermissions(const core::DeviceId& guestId, core::PermissionFlags flags) {
+    if (impl_ && impl_->deps.permissionManager) {
+        (void)impl_->deps.permissionManager->setGuestPermissions(guestId, flags);
+    }
+}
+
 void HostSession::stop() noexcept {
     if (impl_) {
         impl_->teardownAll();
@@ -1296,6 +1454,15 @@ HostSessionStats HostSession::stats() const {
     s.framesCaptured = impl_->framesCaptured.load(std::memory_order_relaxed);
     s.framesEncoded = impl_->framesEncoded.load(std::memory_order_relaxed);
     s.audioFramesSent = impl_->audioFramesSent.load(std::memory_order_relaxed);
+    s.videoFramesSuppressedByPermission =
+        impl_->videoFramesSuppressedByPermission.load(std::memory_order_relaxed);
+    s.audioFramesMutedByPermission =
+        impl_->audioFramesMutedByPermission.load(std::memory_order_relaxed);
+    s.inputPacketsDroppedByPermission =
+        impl_->inputPacketsDroppedByPermission.load(std::memory_order_relaxed);
+    if (impl_->deps.permissionManager) {
+        s.activePermissionsMask = impl_->deps.permissionManager->snapshot().raw();
+    }
     s.mailboxDroppedFrames = impl_->captureMailbox.droppedFrameCount();
     s.pliCount = impl_->pliCount.load(std::memory_order_relaxed);
     s.rpiCount = impl_->rpiCount.load(std::memory_order_relaxed);
@@ -1303,6 +1470,7 @@ HostSessionStats HostSession::stats() const {
     s.activeResources = activeResourceCount();
     {
         std::lock_guard<std::mutex> lock(impl_->stateMutex);
+        s.activeGuestDeviceId = impl_->activeGuestDeviceId;
         s.activeGuestName = impl_->activeGuestName;
         s.lastExplanation = impl_->lastExplanation;
         if (impl_->negotiated.has_value()) {
