@@ -19,6 +19,7 @@ enum class TrayAction : std::uint8_t {
     SwitchToIdle = 5,
     EmergencyKillSwitchOrDisconnect = 6,
     ExitApplication = 7,
+    TerminateAllSessions = 8,
 };
 
 /// Platform-agnostic system tray icon & context menu interface (Shell_NotifyIconW on Windows).
@@ -38,6 +39,10 @@ public:
 
     virtual void updateStatus(session::AppMode mode, protocol::SessionState sessionState,
                               std::string_view tooltipOverride = {}) noexcept = 0;
+
+    /// Displays an OS-level toast notification if supported (no-op otherwise).
+    virtual void showToastNotification(std::string_view /*title*/, std::string_view /*message*/,
+                                       bool /*warning*/ = false) noexcept {}
 
     /// Non-blocking pump processing OS tray messages on the UI thread.
     virtual void pumpEvents() noexcept = 0;

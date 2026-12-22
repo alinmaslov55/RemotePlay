@@ -1,6 +1,7 @@
 #include "remoteplay/host/HostEngine.hpp"
 
 #include "remoteplay/core/Logging.hpp"
+#include "remoteplay/security/PermissionManager.hpp"
 
 namespace remoteplay::host {
 
@@ -70,6 +71,7 @@ void DefaultHostEngine::stop() noexcept {
         inputInjector_->releaseAllRemoteInputs();
         inputInjector_.reset();
     }
+    security::g_remoteInputKilled.store(false, std::memory_order_release);
 
     // 3. Audio capture, video encoder, and screen capture
     if (audioCapture_) {

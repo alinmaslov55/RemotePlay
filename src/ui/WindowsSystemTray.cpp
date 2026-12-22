@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <cwchar>
 #include <string>
 
 #ifdef _MSC_VER
@@ -35,6 +36,7 @@ constexpr UINT_PTR kMenuGuest = 1004U;
 constexpr UINT_PTR kMenuIdle = 1005U;
 constexpr UINT_PTR kMenuKillSwitch = 1006U;
 constexpr UINT_PTR kMenuExit = 1007U;
+constexpr UINT_PTR kMenuTerminateAll = 1008U;
 
 std::atomic<std::uint32_t> g_trayWindowSeq{1U};
 
@@ -151,6 +153,30 @@ public:
         (void)Shell_NotifyIconW(NIM_MODIFY, &nid_);
     }
 
+    void showToastNotification(std::string_view title, std::string_view message,
+                               bool warning) noexcept override {
+        if (!iconAdded_ || hwnd_ == nullptr) {
+            return;
+        }
+        std::memset(nid_.szInfoTitle, 0, sizeof(nid_.szInfoTitle));
+        std::memset(nid_.szInfo, 0, sizeof(nid_.szInfo));
+        const std::wstring titleW = utf8ToWide(title);
+        const std::wstring msgW = utf8ToWide(message);
+        const std::size_t maxTitle = (sizeof(nid_.szInfoTitle) / sizeof(nid_.szInfoTitle[0])) - 1U;
+        const std::size_t maxMsg = (sizeof(nid_.szInfo) / sizeof(nid_.szInfo[0])) - 1U;
+        const std::size_t copyTitle = (std::min)(titleW.size(), maxTitle);
+        const std::size_t copyMsg = (std::min)(msgW.size(), maxMsg);
+        if (copyTitle > 0U) {
+            std::wmemcpy(nid_.szInfoTitle, titleW.data(), copyTitle);
+        }
+        if (copyMsg > 0U) {
+            std::wmemcpy(nid_.szInfo, msgW.data(), copyMsg);
+        }
+        nid_.uFlags = NIF_INFO;
+        nid_.dwInfoFlags = warning ? NIIF_WARNING : NIIF_INFO;
+        (void)Shell_NotifyIconW(NIM_MODIFY, &nid_);
+    }
+
     void pumpEvents() noexcept override {
         if (hwnd_ == nullptr) {
             return;
@@ -223,8 +249,13 @@ private:
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
         AppendMenuW(menu, MF_STRING, kMenuKillSwitch,
-                    currentMode_ == session::AppMode::Host ? L"Emergency Kill Switch / Stop Hosting"
-                                                           : L"Disconnect Active Session");
+                    currentMode_ == session::AppMode::Host
+                        ? L"Emergency Kill Remote Input (Stop Input Now)"
+                        : L"Disconnect Active Session");
+        if (currentMode_ == session::AppMode::Host) {
+            AppendMenuW(menu, MF_STRING, kMenuTerminateAll,
+                        L"Terminate All Sessions (Stop Hosting)");
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kMenuExit, L"Exit RemotePlay");
 
@@ -255,6 +286,9 @@ private:
             break;
         case kMenuKillSwitch:
             emit(TrayAction::EmergencyKillSwitchOrDisconnect);
+            break;
+        case kMenuTerminateAll:
+            emit(TrayAction::TerminateAllSessions);
             break;
         case kMenuExit:
             emit(TrayAction::ExitApplication);

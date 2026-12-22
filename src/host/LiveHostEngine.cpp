@@ -1,6 +1,7 @@
 #include "remoteplay/host/LiveHostEngine.hpp"
 
 #include "remoteplay/core/Logging.hpp"
+#include "remoteplay/security/PermissionManager.hpp"
 
 namespace remoteplay::host {
 
@@ -11,7 +12,7 @@ LiveHostEngine::~LiveHostEngine() {
 }
 
 core::Status LiveHostEngine::start(const HostStartOptions& options) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     if (running_) {
         return core::makeError(core::ErrorCode::AlreadyInitialized,
                                "LiveHostEngine is already running");
@@ -68,8 +69,15 @@ core::Status LiveHostEngine::start(const HostStartOptions& options) {
     }
 
     const std::uint16_t port = session->signalingPort();
+    std::string killChord = options.config.host.killSwitchChord.empty()
+                                ? std::string("Ctrl+Alt+Shift+Pause")
+                                : options.config.host.killSwitchChord;
     session_ = std::move(session);
+    activeKillChord_ = killChord;
     running_ = true;
+    lock.unlock();
+
+    startHotkeyMonitorIfEnabled(std::move(killChord));
 
     RP_LOG_INFO(core::LogCategory::Session,
                 "LiveHostEngine started (headless={}, signaling_port={}, lan_udp_port={}, "
@@ -80,10 +88,16 @@ core::Status LiveHostEngine::start(const HostStartOptions& options) {
 }
 
 void LiveHostEngine::stop() noexcept {
+    {
+        std::lock_guard<std::mutex> hlock(hotkeyMutex_);
+        hotkeyMonitor_.stop();
+    }
+
     std::unique_ptr<HostSession> toStop;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!running_ && !session_) {
+            security::g_remoteInputKilled.store(false, std::memory_order_release);
             return;
         }
         toStop = std::move(session_);
@@ -98,6 +112,7 @@ void LiveHostEngine::stop() noexcept {
         toStop->stop();
         toStop.reset();
     }
+    security::g_remoteInputKilled.store(false, std::memory_order_release);
 
     RP_LOG_INFO(core::LogCategory::Session,
                 "LiveHostEngine stopped and all GPU/network/pairing resources released");
@@ -139,6 +154,7 @@ HostRuntimeSnapshot LiveHostEngine::runtimeSnapshot() const {
         snap.activeGuestDeviceId = st.activeGuestDeviceId;
         snap.activeGuestName = st.activeGuestName;
         snap.activePermissionsMask = st.activePermissionsMask;
+        snap.emergencyInputKilled = st.emergencyInputKilled;
         snap.activeCodecSummary = st.activeCodecSummary;
         snap.lastExplanation = st.lastExplanation;
         snap.framesCaptured = st.framesCaptured;
@@ -172,6 +188,91 @@ void LiveHostEngine::setGuestPermissions(const core::DeviceId& guestId,
     std::lock_guard<std::mutex> lock(mutex_);
     if (session_) {
         session_->setGuestPermissions(guestId, flags);
+    }
+}
+
+void LiveHostEngine::triggerEmergencyInputKill() noexcept {
+    security::g_remoteInputKilled.store(true, std::memory_order_release);
+    std::string chordCopy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        chordCopy = activeKillChord_;
+        if (session_) {
+            session_->triggerEmergencyInputKillSwitch();
+        }
+    }
+    notifyEmergencyKillAlert(chordCopy, true);
+}
+
+void LiveHostEngine::resumeRemoteInput() noexcept {
+    security::g_remoteInputKilled.store(false, std::memory_order_release);
+    std::string chordCopy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        chordCopy = activeKillChord_;
+        if (session_) {
+            session_->clearEmergencyInputKillSwitch();
+        }
+    }
+    notifyEmergencyKillAlert(chordCopy, false);
+}
+
+void LiveHostEngine::terminateAllSessions() noexcept {
+    security::g_remoteInputKilled.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (session_) {
+            session_->triggerEmergencyInputKillSwitch();
+        }
+    }
+    RP_LOG_WARN(core::LogCategory::Security,
+                "SEC-005 Terminate All Sessions triggered — closing all peers, stopping capture/"
+                "encode, and unplugging virtual gamepads");
+    stop();
+}
+
+void LiveHostEngine::updateKillSwitchChord(std::string chord) {
+    if (chord.empty()) {
+        chord = "Ctrl+Alt+Shift+Pause";
+    }
+    bool shouldRestart = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        activeKillChord_ = chord;
+        shouldRestart = running_;
+    }
+    if (shouldRestart) {
+        startHotkeyMonitorIfEnabled(std::move(chord));
+    }
+}
+
+void LiveHostEngine::setEmergencyKillAlertCallback(EmergencyKillAlertCallback cb) {
+    std::lock_guard<std::mutex> lock(alertMutex_);
+    alertCallback_ = std::move(cb);
+}
+
+void LiveHostEngine::startHotkeyMonitorIfEnabled(std::string chord) {
+    if (!config_.enableGlobalHotkeyMonitor) {
+        return;
+    }
+    std::lock_guard<std::mutex> hlock(hotkeyMutex_);
+    hotkeyMonitor_.stop();
+    auto st = hotkeyMonitor_.start(
+        std::move(chord), [this](std::int64_t /*triggerUs*/) { triggerEmergencyInputKill(); });
+    if (!st.has_value()) {
+        RP_LOG_WARN(core::LogCategory::Security, "GlobalHotkeyMonitor failed to start: {}",
+                    st.error().message);
+    }
+}
+
+void LiveHostEngine::notifyEmergencyKillAlert(std::string_view chordUsed, bool killed) const {
+    EmergencyKillAlertCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(alertMutex_);
+        cb = alertCallback_;
+    }
+    if (cb) {
+        cb(chordUsed, killed);
     }
 }
 

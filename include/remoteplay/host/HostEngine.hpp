@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -36,6 +37,7 @@ struct HostRuntimeSnapshot {
     std::string activeGuestName{};
     std::optional<core::DeviceId> activeGuestDeviceId{};
     std::uint32_t activePermissionsMask{0U};
+    bool emergencyInputKilled{false};
     std::string activeCodecSummary{};
     std::string lastExplanation{};
     std::uint64_t framesCaptured{0U};
@@ -74,9 +76,18 @@ public:
         return snap;
     }
 
+    using EmergencyKillAlertCallback = std::function<void(std::string_view chordUsed, bool killed)>;
+
     virtual void setActivePermissions(core::PermissionFlags /*flags*/) {}
     virtual void setGuestPermissions(const core::DeviceId& /*guestId*/,
                                      core::PermissionFlags /*flags*/) {}
+    virtual void triggerEmergencyInputKill() noexcept {}
+    virtual void resumeRemoteInput() noexcept {}
+    virtual void terminateAllSessions() noexcept {
+        stop();
+    }
+    virtual void updateKillSwitchChord(std::string /*chord*/) {}
+    virtual void setEmergencyKillAlertCallback(EmergencyKillAlertCallback /*cb*/) {}
 
 protected:
     IHostEngine() = default;

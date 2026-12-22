@@ -148,6 +148,10 @@ struct HostSession::Impl {
         if (!streamingActive.load(std::memory_order_acquire)) {
             return;
         }
+        if (security::g_remoteInputKilled.load(std::memory_order_acquire)) {
+            inputPacketsDroppedByPermission.fetch_add(1U, std::memory_order_relaxed);
+            return;
+        }
         protocol::InputWirePacket packet{};
         if (!protocol::parseInputPacket(bytes, packet)) {
             return;
@@ -1131,11 +1135,22 @@ struct HostSession::Impl {
             peerConnection.reset();
         }
 
-        // 5. Release remote input injector failsafe
+        // 5. Release remote input injector failsafe & unplug any virtual gamepads
+        for (auto& pad : deps.virtualGamepads) {
+            if (pad) {
+                if (pad->isConnected()) {
+                    (void)pad->updateState(input::GamepadStateInput{});
+                }
+                pad->disconnect();
+            }
+        }
+        deps.virtualGamepads.clear();
+
         if (deps.inputInjector) {
             deps.inputInjector->releaseAllRemoteInputs();
             deps.inputInjector.reset();
         }
+        security::g_remoteInputKilled.store(false, std::memory_order_release);
 
         // 6. Shut down GPU/media pipeline in strict reverse order
         if (deps.audioCapture) {
@@ -1418,6 +1433,43 @@ void HostSession::setGuestPermissions(const core::DeviceId& guestId, core::Permi
     }
 }
 
+void HostSession::triggerEmergencyInputKillSwitch() noexcept {
+    security::g_remoteInputKilled.store(true, std::memory_order_release);
+    if (!impl_) {
+        return;
+    }
+
+    if (impl_->deps.inputInjector) {
+        std::lock_guard<std::mutex> lock(impl_->inputMutex);
+        impl_->inputReconciler.releaseAll(*impl_->deps.inputInjector);
+    }
+    for (auto& pad : impl_->deps.virtualGamepads) {
+        if (pad && pad->isConnected()) {
+            (void)pad->updateState(input::GamepadStateInput{});
+            pad->disconnect();
+        }
+    }
+    if (impl_->deps.permissionManager) {
+        (void)impl_->deps.permissionManager->setEmergencyInputKill(true);
+    }
+    RP_LOG_WARN(core::LogCategory::Security,
+                "SEC-005 Emergency remote input kill switch ENGAGED (all remote inputs halted & "
+                "released)");
+}
+
+void HostSession::clearEmergencyInputKillSwitch() noexcept {
+    security::g_remoteInputKilled.store(false, std::memory_order_release);
+    if (!impl_) {
+        return;
+    }
+    if (impl_->deps.permissionManager) {
+        (void)impl_->deps.permissionManager->setEmergencyInputKill(false);
+    }
+    RP_LOG_INFO(core::LogCategory::Security,
+                "SEC-005 Emergency remote input kill switch CLEARED (remote input resumed per "
+                "permission policy)");
+}
+
 void HostSession::stop() noexcept {
     if (impl_) {
         impl_->teardownAll();
@@ -1463,6 +1515,9 @@ HostSessionStats HostSession::stats() const {
     if (impl_->deps.permissionManager) {
         s.activePermissionsMask = impl_->deps.permissionManager->snapshot().raw();
     }
+    s.emergencyInputKilled =
+        security::g_remoteInputKilled.load(std::memory_order_acquire) ||
+        (impl_->deps.permissionManager && impl_->deps.permissionManager->isEmergencyInputKilled());
     s.mailboxDroppedFrames = impl_->captureMailbox.droppedFrameCount();
     s.pliCount = impl_->pliCount.load(std::memory_order_relaxed);
     s.rpiCount = impl_->rpiCount.load(std::memory_order_relaxed);
@@ -1551,6 +1606,7 @@ std::size_t HostSession::activeResourceCount() const noexcept {
     if (impl_->deps.inputInjector) {
         ++n;
     }
+    n += impl_->deps.virtualGamepads.size();
     return n;
 }
 

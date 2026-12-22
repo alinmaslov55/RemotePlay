@@ -230,6 +230,56 @@ void ApplicationController::setGuestPermissions(const core::DeviceId& guestId,
     }
 }
 
+void ApplicationController::triggerEmergencyInputKill() noexcept {
+    std::scoped_lock lock(mutex_);
+    if (hostEngine_) {
+        hostEngine_->triggerEmergencyInputKill();
+    }
+}
+
+void ApplicationController::resumeRemoteInput() noexcept {
+    std::scoped_lock lock(mutex_);
+    if (hostEngine_) {
+        hostEngine_->resumeRemoteInput();
+    }
+}
+
+void ApplicationController::terminateAllSessions() noexcept {
+    ModeChangedCallback cb;
+    AppMode previousMode = AppMode::Idle;
+    {
+        std::scoped_lock lock(mutex_);
+        previousMode = currentMode_;
+        if (hostEngine_) {
+            hostEngine_->terminateAllSessions();
+        }
+        teardownActiveEngineLocked();
+        currentMode_ = AppMode::Idle;
+        if (previousMode != AppMode::Idle) {
+            cb = modeChangedCallback_;
+        }
+    }
+    if (cb && previousMode != AppMode::Idle) {
+        cb(previousMode, AppMode::Idle);
+    }
+}
+
+void ApplicationController::updateHostKillSwitchChord(std::string chord) {
+    std::scoped_lock lock(mutex_);
+    appConfig_.host.killSwitchChord = chord;
+    if (hostEngine_) {
+        hostEngine_->updateKillSwitchChord(std::move(chord));
+    }
+}
+
+void ApplicationController::setEmergencyKillAlertCallback(EmergencyKillAlertCallback callback) {
+    std::scoped_lock lock(mutex_);
+    emergencyKillAlertCallback_ = std::move(callback);
+    if (hostEngine_) {
+        hostEngine_->setEmergencyKillAlertCallback(emergencyKillAlertCallback_);
+    }
+}
+
 host::HostRuntimeSnapshot ApplicationController::hostRuntimeSnapshot() const {
     std::scoped_lock lock(mutex_);
     if (!hostEngine_) {
@@ -256,6 +306,9 @@ core::Status ApplicationController::switchModeLocked(AppMode targetMode) {
         if (!hostEngine_) {
             return core::makeError(core::ErrorCode::InternalError,
                                    "HostEngineFactory returned null");
+        }
+        if (emergencyKillAlertCallback_) {
+            hostEngine_->setEmergencyKillAlertCallback(emergencyKillAlertCallback_);
         }
 
         host::HostStartOptions opts{};

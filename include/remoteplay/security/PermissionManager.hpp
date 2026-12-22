@@ -14,6 +14,10 @@
 
 namespace remoteplay::security {
 
+/// Process-wide wait-free emergency input kill flag checked on every input hot path (< 5 ms
+/// cutoff).
+inline std::atomic<bool> g_remoteInputKilled{false};
+
 enum class PermissionPreset : std::uint8_t {
     CoOpGaming = 0,       ///< ViewScreen + Audio + Gamepad
     FullRemoteGaming = 1, ///< ViewScreen + Audio + Keyboard + Mouse + Gamepad
@@ -62,7 +66,8 @@ public:
 
     /// Wait-free single-instruction permission check safe on capture/encode/audio/input hot paths.
     [[nodiscard]] bool has(core::Permission perm) const noexcept {
-        if (emergencyInputKill_.load(std::memory_order_acquire) &&
+        if ((g_remoteInputKilled.load(std::memory_order_acquire) ||
+             emergencyInputKill_.load(std::memory_order_acquire)) &&
             (perm == core::Permission::Keyboard || perm == core::Permission::Mouse ||
              perm == core::Permission::Gamepad)) {
             return false;
@@ -73,7 +78,8 @@ public:
 
     [[nodiscard]] core::PermissionFlags snapshot() const noexcept {
         core::PermissionFlags flags(mask_.load(std::memory_order_acquire));
-        if (emergencyInputKill_.load(std::memory_order_acquire)) {
+        if (g_remoteInputKilled.load(std::memory_order_acquire) ||
+            emergencyInputKill_.load(std::memory_order_acquire)) {
             flags.revokeAllInput();
         }
         return flags;
@@ -88,7 +94,8 @@ public:
     }
 
     [[nodiscard]] bool isEmergencyInputKilled() const noexcept {
-        return emergencyInputKill_.load(std::memory_order_acquire);
+        return g_remoteInputKilled.load(std::memory_order_acquire) ||
+               emergencyInputKill_.load(std::memory_order_acquire);
     }
 
     // Active / session-wide permission mutators (also updates bound active Guest if any)

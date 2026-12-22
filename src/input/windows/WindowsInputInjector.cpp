@@ -4,6 +4,7 @@
 #include "remoteplay/core/Logging.hpp"
 #include "remoteplay/input/PipeSecurity.hpp"
 #include "remoteplay/protocol/ElevationPipeProtocol.hpp"
+#include "remoteplay/security/PermissionManager.hpp"
 
 #include <algorithm>
 #include <array>
@@ -297,6 +298,11 @@ core::Status WindowsInputInjector::injectWirePacketDirect(const protocol::InputW
 }
 
 core::Status WindowsInputInjector::dispatchPacket(const protocol::InputWirePacket& packet) {
+    if (security::g_remoteInputKilled.load(std::memory_order_acquire)) {
+        return core::makeError(core::ErrorCode::PermissionDenied,
+                               "Remote input halted by emergency kill switch");
+    }
+
     // Keep held-key tracking in sync regardless of direct vs pipe transport
     if (const auto* k = std::get_if<protocol::KeyEventMessage>(&packet)) {
         heldKeys_.set(k->scancode, k->isExtended(), k->isDown());

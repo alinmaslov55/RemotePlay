@@ -64,6 +64,8 @@ public:
     void showWindow() noexcept;
     void hideToTray() noexcept;
     void setSettingsDrawerOpen(bool open) noexcept;
+    void showTrayNotification(std::string_view title, std::string_view message,
+                              bool warning = false) noexcept;
 
     void shutdown() noexcept;
 

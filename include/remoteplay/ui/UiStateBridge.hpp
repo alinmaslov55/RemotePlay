@@ -63,6 +63,7 @@ struct UiStateSnapshot {
     std::int64_t pairingExpiresAtUs{0};
     std::uint16_t hostSignalingPort{0U};
     bool killSwitchArmed{false};
+    bool emergencyInputKilled{false};
     std::string activeGuestName{};
     core::DeviceId activeGuestDeviceId{};
     std::uint32_t hostActivePermissionsMask{0U};
@@ -109,6 +110,8 @@ enum class UiCommandKind : std::uint8_t {
     PairWithHost,
     DisconnectSession,
     TriggerEmergencyKillSwitch,
+    ResumeRemoteInput,
+    TerminateAllSessions,
     SaveSettings,
     ShowMainWindow,
     HideToTray,

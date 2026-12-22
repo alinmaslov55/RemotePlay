@@ -188,6 +188,10 @@ bool GuardedInputInjector::checkGate(core::Permission perm) noexcept {
     if (!inner_) {
         return false;
     }
+    if (security::g_remoteInputKilled.load(std::memory_order_acquire)) {
+        blockedByPermission_.fetch_add(1U, std::memory_order_relaxed);
+        return false;
+    }
     if (permissions_ && !permissions_->has(perm)) {
         blockedByPermission_.fetch_add(1U, std::memory_order_relaxed);
         return false;

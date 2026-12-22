@@ -21,6 +21,7 @@ namespace remoteplay::session {
 using HostEngineFactory = std::function<std::unique_ptr<host::IHostEngine>()>;
 using GuestEngineFactory = std::function<std::unique_ptr<guest::IGuestEngine>()>;
 using ModeChangedCallback = std::function<void(AppMode oldMode, AppMode newMode)>;
+using EmergencyKillAlertCallback = host::IHostEngine::EmergencyKillAlertCallback;
 
 /// Runtime configuration for constructing ApplicationController.
 struct ApplicationRuntimeConfig {
@@ -78,6 +79,11 @@ public:
     void updateAppConfig(core::AppConfig newConfig);
     void setActiveHostPermissions(core::PermissionFlags flags);
     void setGuestPermissions(const core::DeviceId& guestId, core::PermissionFlags flags);
+    void triggerEmergencyInputKill() noexcept;
+    void resumeRemoteInput() noexcept;
+    void terminateAllSessions() noexcept;
+    void updateHostKillSwitchChord(std::string chord);
+    void setEmergencyKillAlertCallback(EmergencyKillAlertCallback callback);
     [[nodiscard]] host::HostRuntimeSnapshot hostRuntimeSnapshot() const;
 
 private:
@@ -93,6 +99,7 @@ private:
     HostEngineFactory hostFactory_{};
     GuestEngineFactory guestFactory_{};
     ModeChangedCallback modeChangedCallback_{};
+    EmergencyKillAlertCallback emergencyKillAlertCallback_{};
 
     AppMode currentMode_{AppMode::Idle};
     std::unique_ptr<host::IHostEngine> hostEngine_{};

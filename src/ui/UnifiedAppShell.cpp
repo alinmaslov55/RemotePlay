@@ -97,6 +97,7 @@ struct UnifiedAppShell::Impl {
     std::array<char, 128> hostAddrInput{"127.0.0.1"};
     std::array<char, 16> hostPortInput{"48910"};
     std::array<char, 24> pairingCodeInput{""};
+    std::array<char, 64> killSwitchChordInput{"Ctrl+Alt+Shift+Pause"};
 
 #ifdef _WIN32
     void releaseRenderTarget() noexcept {
@@ -195,6 +196,9 @@ struct UnifiedAppShell::Impl {
             cmd.kind = (snapshot.mode == session::AppMode::Host)
                            ? UiCommandKind::TriggerEmergencyKillSwitch
                            : UiCommandKind::DisconnectSession;
+            break;
+        case TrayAction::TerminateAllSessions:
+            cmd.kind = UiCommandKind::TerminateAllSessions;
             break;
         case TrayAction::ExitApplication:
             cmd.kind = UiCommandKind::QuitApplication;
@@ -479,14 +483,41 @@ struct UnifiedAppShell::Impl {
         permCheckbox("Voice", core::Permission::Voice);
 
         ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.78F, 0.14F, 0.16F, 1.0F));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90F, 0.20F, 0.22F, 1.0F));
-        if (ImGui::Button("EMERGENCY KILL SWITCH / STOP HOSTING", ImVec2(320.0F, 30.0F))) {
+        if (snapshot.emergencyInputKilled) {
+            ImGui::TextColored(ImVec4(0.95F, 0.28F, 0.28F, 1.0F),
+                               "EMERGENCY INPUT KILL ACTIVE — REMOTE INPUT HALTED (%s)",
+                               snapshot.config.host.killSwitchChord.c_str());
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14F, 0.56F, 0.28F, 1.0F));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18F, 0.68F, 0.34F, 1.0F));
+            if (ImGui::Button("Resume Remote Input", ImVec2(200.0F, 30.0F))) {
+                UiCommand cmd{};
+                cmd.kind = UiCommandKind::ResumeRemoteInput;
+                pushCommand(std::move(cmd));
+            }
+            ImGui::PopStyleColor(2);
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.78F, 0.14F, 0.16F, 1.0F));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90F, 0.20F, 0.22F, 1.0F));
+            if (ImGui::Button("KILL REMOTE INPUT", ImVec2(200.0F, 30.0F))) {
+                UiCommand cmd{};
+                cmd.kind = UiCommandKind::TriggerEmergencyKillSwitch;
+                pushCommand(std::move(cmd));
+            }
+            ImGui::PopStyleColor(2);
+        }
+        ImGui::SameLine(0.0F, 8.0F);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55F, 0.10F, 0.12F, 1.0F));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72F, 0.16F, 0.18F, 1.0F));
+        if (ImGui::Button("Terminate All Sessions", ImVec2(200.0F, 30.0F))) {
             UiCommand cmd{};
-            cmd.kind = UiCommandKind::TriggerEmergencyKillSwitch;
+            cmd.kind = UiCommandKind::TerminateAllSessions;
             pushCommand(std::move(cmd));
         }
         ImGui::PopStyleColor(2);
+        if (!snapshot.config.host.killSwitchChord.empty()) {
+            ImGui::SameLine(0.0F, 10.0F);
+            ImGui::TextDisabled("Hotkey: %s", snapshot.config.host.killSwitchChord.c_str());
+        }
         ImGui::EndChild();
 
         ImGui::Spacing();
@@ -753,6 +784,8 @@ struct UnifiedAppShell::Impl {
         if (!draftInitialized) {
             draftConfig = snapshot.config;
             draftMinimizeToTray = snapshot.minimizeToTrayOnClose;
+            std::snprintf(killSwitchChordInput.data(), killSwitchChordInput.size(), "%s",
+                          draftConfig.host.killSwitchChord.c_str());
             draftInitialized = true;
         }
 
@@ -784,9 +817,16 @@ struct UnifiedAppShell::Impl {
         ImGui::Checkbox("Minimize to System Tray on Close", &draftMinimizeToTray);
 
         ImGui::Spacing();
+        ImGui::SetNextItemWidth(-1.0F);
+        ImGui::InputText("##KillSwitchChord", killSwitchChordInput.data(),
+                         killSwitchChordInput.size());
+        ImGui::TextDisabled("Host Kill Switch (e.g. Ctrl+Alt+Shift+Pause / Ctrl+Alt+F12)");
+
+        ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
         if (ImGui::Button("Save Settings", ImVec2(-1.0F, 34.0F))) {
+            draftConfig.host.killSwitchChord = killSwitchChordInput.data();
             UiCommand cmd{};
             cmd.kind = UiCommandKind::SaveSettings;
             cmd.updatedConfig = draftConfig;
@@ -1033,6 +1073,13 @@ void UnifiedAppShell::setExternalEventCallback(ExternalEventCallback callback) {
 void UnifiedAppShell::setActiveStreamingMode(bool active) noexcept {
     if (impl_) {
         impl_->activeStreamingMode = active;
+    }
+}
+
+void UnifiedAppShell::showTrayNotification(std::string_view title, std::string_view message,
+                                           bool warning) noexcept {
+    if (impl_ && impl_->tray && impl_->tray->isActive()) {
+        impl_->tray->showToastNotification(title, message, warning);
     }
 }
 

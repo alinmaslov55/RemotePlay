@@ -16,6 +16,13 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #ifdef _MSC_VER
 #pragma warning(push, 0)
 #endif
@@ -96,6 +103,8 @@ struct LiveUiCoordinator {
     std::mutex sessionCbMutex{};
     std::optional<std::string> pendingCodecSummary{};
     std::optional<std::string> pendingRejectBanner{};
+    std::mutex killAlertMutex{};
+    std::optional<std::pair<std::string, bool>> pendingKillAlert{};
     std::atomic<bool> disconnectViewportRequested{false};
     std::atomic<bool> pendingHostCursorVisibilityUpdate{false};
     std::atomic<bool> latestHostCursorVisible{true};
@@ -537,7 +546,8 @@ struct LiveUiCoordinator {
             snap.fidelityExplanation = hostSnap.lastExplanation;
             snap.droppedFrames = hostSnap.droppedFrames;
             snap.fps = liveFps;
-            snap.killSwitchArmed = (hostSnap.sessionState == protocol::SessionState::Streaming);
+            snap.killSwitchArmed = hostSnap.running;
+            snap.emergencyInputKilled = hostSnap.emergencyInputKilled;
         } else if (snap.mode == session::AppMode::Guest) {
             if (guestSession) {
                 const auto gsStats = guestSession->stats();
@@ -651,12 +661,26 @@ struct LiveUiCoordinator {
             break;
         }
         case UiCommandKind::TriggerEmergencyKillSwitch: {
+            controller.triggerEmergencyInputKill();
+            banner = "Emergency Kill Switch engaged: all remote inputs halted & released.";
+            bannerError = true;
+            break;
+        }
+        case UiCommandKind::ResumeRemoteInput: {
+            controller.resumeRemoteInput();
+            banner = "Remote input resumed per Host permission policy.";
+            bannerError = false;
+            break;
+        }
+        case UiCommandKind::TerminateAllSessions: {
             stopGuestStream(false, {});
             if (context.pairingCodeManager) {
                 context.pairingCodeManager->invalidateActiveCode();
             }
-            (void)controller.switchMode(session::AppMode::Idle);
-            banner = "Emergency Kill Switch activated: Host stopped & remote inputs released.";
+            controller.terminateAllSessions();
+            banner = "All sessions terminated: peers closed, capture/encode stopped, virtual "
+                     "gamepads unplugged.";
+            bannerError = false;
             break;
         }
         case UiCommandKind::RegeneratePairingCode: {
@@ -728,6 +752,7 @@ struct LiveUiCoordinator {
         }
         case UiCommandKind::SaveSettings: {
             minimizeToTray = cmd.minimizeToTrayOnClose;
+            controller.updateHostKillSwitchChord(cmd.updatedConfig.host.killSwitchChord);
             controller.updateAppConfig(cmd.updatedConfig);
             if (!context.configPath.empty()) {
                 if (auto st = core::saveConfigAtomic(context.configPath, cmd.updatedConfig);
@@ -784,6 +809,32 @@ struct LiveUiCoordinator {
                 RP_LOG_ERROR(core::LogCategory::Session, "{}", *nextReject);
                 banner = std::move(*nextReject);
                 bannerError = true;
+                snapshotDirty.store(true, std::memory_order_release);
+            }
+
+            std::optional<std::pair<std::string, bool>> killAlert;
+            {
+                std::lock_guard<std::mutex> lock(killAlertMutex);
+                if (pendingKillAlert.has_value()) {
+                    killAlert = std::move(pendingKillAlert);
+                    pendingKillAlert.reset();
+                }
+            }
+            if (killAlert.has_value()) {
+                const auto& [chord, killed] = *killAlert;
+                if (killed) {
+                    banner = "EMERGENCY KILL SWITCH (" + chord +
+                             "): Remote keyboard, mouse & gamepad halted!";
+                    bannerError = true;
+                    shell.showTrayNotification("RemotePlay Emergency Kill Switch", banner, true);
+#ifdef _WIN32
+                    (void)MessageBeep(MB_ICONWARNING);
+#endif
+                } else {
+                    banner = "Remote input resumed per Host permission policy.";
+                    bannerError = false;
+                    shell.showTrayNotification("RemotePlay Input Resumed", banner, false);
+                }
                 snapshotDirty.store(true, std::memory_order_release);
             }
         }
@@ -902,6 +953,17 @@ int runUnifiedApp(session::ApplicationController& controller, const core::CliOpt
     }
 
     LiveUiCoordinator coordinator(controller, options, context, shell, bridge);
+    controller.setEmergencyKillAlertCallback([&coordinator](std::string_view chord, bool killed) {
+        std::lock_guard<std::mutex> lock(coordinator.killAlertMutex);
+        coordinator.pendingKillAlert = std::make_pair(std::string(chord), killed);
+        coordinator.snapshotDirty.store(true, std::memory_order_release);
+    });
+    controller.setEmergencyKillAlertCallback(
+        [&coordinator](std::string_view chord, bool killed) {
+            std::lock_guard<std::mutex> lock(coordinator.killAlertMutex);
+            coordinator.pendingKillAlert = std::make_pair(std::string(chord), killed);
+            coordinator.snapshotDirty.store(true, std::memory_order_release);
+        });
     controller.setModeChangedCallback([&coordinator](session::AppMode, session::AppMode newMode) {
         coordinator.syncDiscoveryForMode(newMode);
         coordinator.snapshotDirty.store(true, std::memory_order_release);

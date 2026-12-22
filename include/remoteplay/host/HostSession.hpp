@@ -5,6 +5,7 @@
 #include "remoteplay/core/MediaTypes.hpp"
 #include "remoteplay/core/Permissions.hpp"
 #include "remoteplay/input/IInputInjector.hpp"
+#include "remoteplay/input/IVirtualGamepad.hpp"
 #include "remoteplay/media/GpuContext.hpp"
 #include "remoteplay/media/IAudioCapture.hpp"
 #include "remoteplay/media/IAudioEncoder.hpp"
@@ -26,6 +27,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace remoteplay::host {
 
@@ -39,6 +41,7 @@ struct HostSessionDependencies {
     std::unique_ptr<media::IAudioCapture> audioCapture{};
     std::unique_ptr<media::IAudioEncoder> audioEncoder{};
     std::unique_ptr<input::IInputInjector> inputInjector{};
+    std::vector<std::unique_ptr<input::IVirtualGamepad>> virtualGamepads{};
     std::optional<media::DisplayOutputInfo> displayOverride{};
     std::optional<media::EncoderCapabilities> encoderCapabilitiesOverride{};
     protocol::AudioCapabilityWire audioCapabilities{};
@@ -86,6 +89,7 @@ struct HostSessionStats {
     std::uint64_t audioFramesMutedByPermission{0U};
     std::uint64_t inputPacketsDroppedByPermission{0U};
     std::uint32_t activePermissionsMask{0U};
+    bool emergencyInputKilled{false};
     std::optional<core::DeviceId> activeGuestDeviceId{};
     std::uint64_t mailboxDroppedFrames{0U};
     std::uint64_t pliCount{0U};
@@ -136,6 +140,12 @@ public:
     void setActiveGuestPermissions(core::PermissionFlags flags);
     void applyPermissionPreset(security::PermissionPreset preset);
     void setGuestPermissions(const core::DeviceId& guestId, core::PermissionFlags flags);
+
+    /// Atomically engages/clears the SEC-005 emergency input kill switch, halting remote input
+    /// in < 5 ms, releasing all held keys/buttons, resetting/disconnecting virtual gamepads,
+    /// and notifying the Guest of revoked input permissions.
+    void triggerEmergencyInputKillSwitch() noexcept;
+    void clearEmergencyInputKillSwitch() noexcept;
 
     /// Gracefully notifies peer (if connected), stops all worker threads, releases GPU/network
     /// resources in strict reverse dependency order, and transitions to Terminated.
