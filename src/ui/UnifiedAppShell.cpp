@@ -99,6 +99,11 @@ struct UnifiedAppShell::Impl {
     std::array<char, 24> pairingCodeInput{""};
     std::array<char, 64> killSwitchChordInput{"Ctrl+Alt+Shift+Pause"};
 
+    std::uint64_t activeApprovalRequestId{0U};
+    int approvalPresetIndex{0};
+    bool approvalAlwaysTrust{false};
+    std::int64_t copiedFeedbackUntilUs{0};
+
 #ifdef _WIN32
     void releaseRenderTarget() noexcept {
         if (d3dContext) {
@@ -359,81 +364,274 @@ struct UnifiedAppShell::Impl {
     }
 
     void drawHostWorkspace(const ModePalette& pal) {
-        // Amber hero banner
+        const std::int64_t nowUs = core::nowUs();
+        const bool isGuestConnected =
+            snapshot.hostOnline && (snapshot.sessionState == protocol::SessionState::Handshaking ||
+                                    snapshot.sessionState == protocol::SessionState::Negotiating ||
+                                    snapshot.sessionState == protocol::SessionState::Streaming ||
+                                    snapshot.sessionState == protocol::SessionState::Reconnecting ||
+                                    !snapshot.activeGuestName.empty());
+
+        // Amber Host Control Center Hero Banner + Online/Offline Toggle
         ImGui::PushStyleColor(ImGuiCol_ChildBg, toImVec4(pal.accentSoftBg));
         ImGui::PushStyleColor(ImGuiCol_Border, toImVec4(pal.accentBorder));
-        ImGui::BeginChild("##HostBanner", ImVec2(0.0F, 82.0F), true);
-        ImGui::TextColored(
-            toImVec4(pal.accent), "%.*s  |  State: %.*s", static_cast<int>(pal.bannerTitle.size()),
-            pal.bannerTitle.data(),
-            static_cast<int>(protocol::sessionStateName(snapshot.sessionState).size()),
-            protocol::sessionStateName(snapshot.sessionState).data());
-        ImGui::TextDisabled("%.*s", static_cast<int>(pal.bannerSubtitle.size()),
-                            pal.bannerSubtitle.data());
-        if (snapshot.hostSignalingPort > 0U) {
-            ImGui::Text("LAN TLS 1.3 Port: %u   |   Active Guest: %s", snapshot.hostSignalingPort,
-                        snapshot.activeGuestName.empty() ? "None (Listening)"
-                                                         : snapshot.activeGuestName.c_str());
+        ImGui::BeginChild("##HostBanner", ImVec2(0.0F, 92.0F), true);
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(toImVec4(pal.accent), "%.*s  |  %s",
+                           static_cast<int>(pal.bannerTitle.size()), pal.bannerTitle.data(),
+                           snapshot.hostOnline
+                               ? protocol::sessionStateName(snapshot.sessionState).data()
+                               : "Offline");
+
+        ImGui::SameLine(0.0F, 18.0F);
+        if (snapshot.hostOnline) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14F, 0.52F, 0.28F, 1.0F));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.66F, 0.24F, 0.16F, 1.0F));
+            if (ImGui::Button("ONLINE (Click to Go Offline)", ImVec2(215.0F, 26.0F))) {
+                snapshot.hostOnline = false;
+                snapshot.sessionState = protocol::SessionState::Idle;
+                UiCommand cmd{};
+                cmd.kind = UiCommandKind::SetHostOnline;
+                cmd.flag = false;
+                pushCommand(std::move(cmd));
+            }
+            ImGui::PopStyleColor(2);
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.32F, 0.34F, 0.40F, 1.0F));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, toImVec4(pal.accent));
+            if (ImGui::Button("OFFLINE (Go Online)", ImVec2(190.0F, 26.0F))) {
+                snapshot.hostOnline = true;
+                UiCommand cmd{};
+                cmd.kind = UiCommandKind::SetHostOnline;
+                cmd.flag = true;
+                pushCommand(std::move(cmd));
+            }
+            ImGui::PopStyleColor(2);
+        }
+
+        ImGui::SameLine(0.0F, 16.0F);
+        bool requireApproval = !snapshot.hostAllowUnattendedTrusted;
+        if (ImGui::Checkbox("Require Connection Approval", &requireApproval)) {
+            snapshot.hostAllowUnattendedTrusted = !requireApproval;
+            UiCommand cmd{};
+            cmd.kind = UiCommandKind::SetAllowUnattendedTrusted;
+            cmd.flag = snapshot.hostAllowUnattendedTrusted;
+            pushCommand(std::move(cmd));
+        }
+
+        if (snapshot.hostOnline) {
+            ImGui::Text("TLS 1.3 Listening Port: %u   |   Active Guest: %s",
+                        snapshot.hostSignalingPort,
+                        isGuestConnected
+                            ? (snapshot.activeGuestName.empty() ? "Connecting..."
+                                                                : snapshot.activeGuestName.c_str())
+                            : "None (Ready for pairing & streaming)");
+        } else {
+            ImGui::TextDisabled("Host is OFFLINE — 0 listening sockets, capture devices, or "
+                                "encoder handles active.");
         }
         ImGui::EndChild();
         ImGui::PopStyleColor(2);
 
         ImGui::Spacing();
 
-        // Pairing Code Card + Emergency Kill Switch
-        ImGui::BeginChild("##HostPairingCard", ImVec2(0.0F, 140.0F), true);
-        ImGui::TextColored(toImVec4(pal.accent), "Single-Use Pairing Code (5-Minute TTL)");
-        ImGui::Separator();
+        // Top Control Row: Pairing Card + Emergency Safety & Kill Switch
+        if (ImGui::BeginTable("##HostTopCards", 2, ImGuiTableFlags_SizingStretchSame)) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::BeginChild("##HostPairingCard", ImVec2(0.0F, 118.0F), true);
+            ImGui::TextColored(toImVec4(pal.accent), "Single-Use Pairing Code (5-Min TTL)");
+            ImGui::Separator();
 
-        if (!snapshot.activePairingCode.empty()) {
-            const std::int64_t nowUs = core::nowUs();
-            const double remainSec =
-                std::max(0.0, static_cast<double>(snapshot.pairingExpiresAtUs - nowUs) / 1e6);
-            const double totalSec = std::max(1.0, static_cast<double>(snapshot.pairingExpiresAtUs -
-                                                                      snapshot.pairingCreatedAtUs) /
-                                                      1e6);
-            const float frac = static_cast<float>(std::clamp(remainSec / totalSec, 0.0, 1.0));
+            if (!snapshot.hostOnline) {
+                ImGui::TextDisabled("Go Online to generate or accept pairing codes.");
+            } else if (!snapshot.activePairingCode.empty()) {
+                const double remainSec =
+                    std::max(0.0, static_cast<double>(snapshot.pairingExpiresAtUs - nowUs) / 1e6);
+                const double totalSec =
+                    std::max(1.0, static_cast<double>(snapshot.pairingExpiresAtUs -
+                                                      snapshot.pairingCreatedAtUs) /
+                                      1e6);
+                const float frac = static_cast<float>(std::clamp(remainSec / totalSec, 0.0, 1.0));
 
-            ImGui::Text("Active Code:  %s   (expires in %.0f s)",
-                        snapshot.activePairingCode.c_str(), remainSec);
-            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, toImVec4(pal.accent));
-            ImGui::ProgressBar(frac, ImVec2(320.0F, 8.0F), "");
-            ImGui::PopStyleColor();
-            ImGui::SameLine();
-            if (ImGui::Button("Copy Code")) {
-                ImGui::SetClipboardText(snapshot.activePairingCode.c_str());
+                ImGui::Text("Code: %s   (%.0f s  |  %u tries)", snapshot.activePairingCode.c_str(),
+                            remainSec, snapshot.pairingRemainingAttempts);
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, toImVec4(pal.accent));
+                ImGui::ProgressBar(frac, ImVec2(-1.0F, 8.0F), "");
+                ImGui::PopStyleColor();
+                const bool showCopied = (nowUs < copiedFeedbackUntilUs);
+                if (ImGui::Button(showCopied ? "Copied!" : "Copy Code")) {
+                    ImGui::SetClipboardText(snapshot.activePairingCode.c_str());
+                    copiedFeedbackUntilUs = nowUs + 2'000'000LL;
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Regenerate")) {
+                    UiCommand cmd{};
+                    cmd.kind = UiCommandKind::RegeneratePairingCode;
+                    pushCommand(std::move(cmd));
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Invalidate")) {
+                    UiCommand cmd{};
+                    cmd.kind = UiCommandKind::InvalidatePairingCode;
+                    pushCommand(std::move(cmd));
+                }
+            } else {
+                ImGui::TextDisabled("No active pairing code.");
+                if (ImGui::Button("Generate Pairing Code")) {
+                    UiCommand cmd{};
+                    cmd.kind = UiCommandKind::RegeneratePairingCode;
+                    pushCommand(std::move(cmd));
+                }
             }
-            ImGui::SameLine();
-            if (ImGui::Button("Regenerate")) {
+            ImGui::EndChild();
+
+            ImGui::TableNextColumn();
+            ImGui::BeginChild("##HostSafetyCard", ImVec2(0.0F, 118.0F), true);
+            ImGui::TextColored(ImVec4(0.96F, 0.36F, 0.36F, 1.0F),
+                               "Emergency Kill Switch & Session Cutoff");
+            ImGui::Separator();
+
+            if (snapshot.emergencyInputKilled) {
+                ImGui::TextColored(ImVec4(0.95F, 0.28F, 0.28F, 1.0F), "REMOTE INPUT DISABLED (%s)",
+                                   snapshot.config.host.killSwitchChord.c_str());
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14F, 0.56F, 0.28F, 1.0F));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18F, 0.68F, 0.34F, 1.0F));
+                if (ImGui::Button("Resume Remote Input", ImVec2(190.0F, 28.0F))) {
+                    snapshot.emergencyInputKilled = false;
+                    UiCommand cmd{};
+                    cmd.kind = UiCommandKind::ResumeRemoteInput;
+                    pushCommand(std::move(cmd));
+                }
+                ImGui::PopStyleColor(2);
+            } else {
+                ImGui::TextDisabled("Hotkey: %s", snapshot.config.host.killSwitchChord.c_str());
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.78F, 0.14F, 0.16F, 1.0F));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90F, 0.20F, 0.22F, 1.0F));
+                if (ImGui::Button("EMERGENCY DISABLE INPUT", ImVec2(210.0F, 28.0F))) {
+                    snapshot.emergencyInputKilled = true;
+                    UiCommand cmd{};
+                    cmd.kind = UiCommandKind::TriggerEmergencyKillSwitch;
+                    pushCommand(std::move(cmd));
+                }
+                ImGui::PopStyleColor(2);
+            }
+            ImGui::SameLine(0.0F, 8.0F);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55F, 0.10F, 0.12F, 1.0F));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72F, 0.16F, 0.18F, 1.0F));
+            if (ImGui::Button("Terminate All Sessions", ImVec2(175.0F, 28.0F))) {
                 UiCommand cmd{};
-                cmd.kind = UiCommandKind::RegeneratePairingCode;
+                cmd.kind = UiCommandKind::TerminateAllSessions;
                 pushCommand(std::move(cmd));
             }
-            ImGui::SameLine();
-            if (ImGui::Button("Invalidate")) {
-                UiCommand cmd{};
-                cmd.kind = UiCommandKind::InvalidatePairingCode;
-                pushCommand(std::move(cmd));
-            }
-        } else {
-            ImGui::TextDisabled("No active pairing code. Generate one to pair a new Guest.");
-            if (ImGui::Button("Generate Pairing Code")) {
-                UiCommand cmd{};
-                cmd.kind = UiCommandKind::RegeneratePairingCode;
-                pushCommand(std::move(cmd));
-            }
+            ImGui::PopStyleColor(2);
+            ImGui::EndChild();
+            ImGui::EndTable();
         }
 
-        // Live Fine-Grained Guest Permissions & Presets
         ImGui::Spacing();
+
+        // Active Guest Card & Live Per-Guest Permissions (SEC-004)
+        ImGui::BeginChild("##HostActiveGuestCard", ImVec2(0.0F, 178.0F), true);
+        if (isGuestConnected) {
+            ImGui::TextColored(toImVec4(pal.accent), "Active Guest: %s",
+                               snapshot.activeGuestName.empty() ? "Connected Guest"
+                                                                : snapshot.activeGuestName.c_str());
+            if (!snapshot.hostActiveGuestVisualFingerprint.empty()) {
+                ImGui::SameLine(0.0F, 10.0F);
+                ImGui::TextDisabled("[%s]", snapshot.hostActiveGuestVisualFingerprint.c_str());
+            }
+
+            // Player Slot badge
+            ImGui::SameLine(0.0F, 12.0F);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20F, 0.25F, 0.34F, 1.0F));
+            ImGui::SmallButton(("Slot P" + std::to_string(snapshot.hostActiveGuestSlot)).c_str());
+            ImGui::PopStyleColor();
+
+            // P2P / TURN Route badge
+            ImGui::SameLine(0.0F, 6.0F);
+            ImVec4 routeCol(0.45F, 0.48F, 0.54F, 1.0F);
+            if (snapshot.hostTransportRoute == host::TransportRouteKind::DirectLanP2P) {
+                routeCol = ImVec4(0.14F, 0.56F, 0.32F, 1.0F);
+            } else if (snapshot.hostTransportRoute == host::TransportRouteKind::DirectWanP2P) {
+                routeCol = ImVec4(0.12F, 0.52F, 0.68F, 1.0F);
+            } else if (snapshot.hostTransportRoute == host::TransportRouteKind::TurnRelay) {
+                routeCol = ImVec4(0.74F, 0.44F, 0.12F, 1.0F);
+            }
+            ImGui::PushStyleColor(ImGuiCol_Button, routeCol);
+            const auto routeName = host::transportRouteKindName(snapshot.hostTransportRoute);
+            ImGui::SmallButton(std::string(routeName).c_str());
+            ImGui::PopStyleColor();
+
+            // Session Timer
+            if (snapshot.hostSessionStartedAtUs > 0 && nowUs >= snapshot.hostSessionStartedAtUs) {
+                const auto totalSec =
+                    static_cast<std::uint64_t>((nowUs - snapshot.hostSessionStartedAtUs) / 1e6);
+                const std::uint64_t hrs = totalSec / 3600U;
+                const std::uint64_t mins = (totalSec % 3600U) / 60U;
+                const std::uint64_t secs = totalSec % 60U;
+                ImGui::SameLine(0.0F, 12.0F);
+                if (hrs > 0U) {
+                    ImGui::Text("Timer: %02llu:%02llu:%02llu", static_cast<unsigned long long>(hrs),
+                                static_cast<unsigned long long>(mins),
+                                static_cast<unsigned long long>(secs));
+                } else {
+                    ImGui::Text("Timer: %02llu:%02llu", static_cast<unsigned long long>(mins),
+                                static_cast<unsigned long long>(secs));
+                }
+            }
+
+            // Right-side Terminate Connection button (keeps Host online!)
+            ImGui::SameLine(0.0F, 18.0F);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76F, 0.16F, 0.18F, 1.0F));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90F, 0.22F, 0.24F, 1.0F));
+            if (ImGui::SmallButton("Terminate Connection")) {
+                snapshot.activeGuestName.clear();
+                snapshot.activeGuestDeviceId = core::DeviceId{};
+                snapshot.hostSessionStartedAtUs = 0;
+                snapshot.sessionState = protocol::SessionState::DiscoveringOrSignaling;
+                UiCommand cmd{};
+                cmd.kind = UiCommandKind::DisconnectActiveGuest;
+                pushCommand(std::move(cmd));
+            }
+            ImGui::PopStyleColor(2);
+
+            ImGui::Separator();
+            const double mbps = static_cast<double>(snapshot.bitrateKbps) / 1000.0;
+            ImGui::Text(
+                "Codec: %s  |  FPS: %.1f  |  RTT: %u ms  |  Bitrate: %.2f Mbps  |  Frames: %llu "
+                "(Drops: %llu)  |  Audio: %llu  |  Blocked Input: %llu",
+                snapshot.activeCodecSummary.empty() ? "Negotiating..."
+                                                    : snapshot.activeCodecSummary.c_str(),
+                snapshot.fps, snapshot.hostRttMs, mbps,
+                static_cast<unsigned long long>(snapshot.hostFramesEncoded),
+                static_cast<unsigned long long>(snapshot.droppedFrames),
+                static_cast<unsigned long long>(snapshot.hostAudioFramesSent),
+                static_cast<unsigned long long>(snapshot.hostInputPacketsDropped));
+        } else {
+            ImGui::TextColored(toImVec4(pal.accent), "Active Guest Card: No Guest Connected");
+            ImGui::SameLine(0.0F, 14.0F);
+            ImGui::TextDisabled(
+                snapshot.hostOnline
+                    ? "(Configure default session permissions below or await incoming request)"
+                    : "(Host Offline)");
+            ImGui::Separator();
+        }
+
+        // Live Fine-Grained Guest Permissions & Presets (works live on Active Guest or defaults)
         const std::uint32_t activeMask =
-            (snapshot.hostActivePermissionsMask != 0U ||
-             snapshot.sessionState == protocol::SessionState::Streaming)
+            (isGuestConnected || snapshot.hostActivePermissionsMask != 0U)
                 ? snapshot.hostActivePermissionsMask
                 : snapshot.config.host.defaultPermissions.raw();
         core::PermissionFlags permFlags(activeMask);
-        ImGui::TextColored(toImVec4(pal.accent), "Live Guest Permissions (SEC-004):");
+        ImGui::Spacing();
+        ImGui::TextUnformatted(isGuestConnected ? "Live Per-Guest Permissions:"
+                                                : "Default New-Guest Permissions:");
+        ImGui::SameLine(0.0F, 12.0F);
         auto emitPermUpdate = [&](core::PermissionFlags nextFlags) {
+            snapshot.hostActivePermissionsMask = nextFlags.raw();
+            snapshot.config.host.defaultPermissions = nextFlags;
             UiCommand cmd{};
             cmd.kind = UiCommandKind::SetGuestPermissions;
             cmd.targetDeviceId = snapshot.activeGuestDeviceId;
@@ -444,12 +642,12 @@ struct UnifiedAppShell::Impl {
             emitPermUpdate(core::PermissionFlags::coOpGaming());
         }
         ImGui::SameLine(0.0F, 6.0F);
-        if (ImGui::SmallButton("Full Remote")) {
-            emitPermUpdate(core::PermissionFlags::fullRemoteGaming());
-        }
-        ImGui::SameLine(0.0F, 6.0F);
         if (ImGui::SmallButton("Spectator")) {
             emitPermUpdate(core::PermissionFlags::spectatorOnly());
+        }
+        ImGui::SameLine(0.0F, 6.0F);
+        if (ImGui::SmallButton("Full Control")) {
+            emitPermUpdate(core::PermissionFlags::fullRemoteGaming());
         }
         ImGui::SameLine(0.0F, 6.0F);
         if (ImGui::SmallButton("Remote Admin")) {
@@ -468,61 +666,24 @@ struct UnifiedAppShell::Impl {
                 emitPermUpdate(updated);
             }
         };
-        permCheckbox("ViewScreen", core::Permission::ViewScreen);
-        ImGui::SameLine(0.0F, 8.0F);
+        permCheckbox("Screen", core::Permission::ViewScreen);
+        ImGui::SameLine(0.0F, 10.0F);
         permCheckbox("Audio", core::Permission::Audio);
-        ImGui::SameLine(0.0F, 8.0F);
+        ImGui::SameLine(0.0F, 10.0F);
         permCheckbox("Keyboard", core::Permission::Keyboard);
-        ImGui::SameLine(0.0F, 8.0F);
+        ImGui::SameLine(0.0F, 10.0F);
         permCheckbox("Mouse", core::Permission::Mouse);
-        ImGui::SameLine(0.0F, 8.0F);
+        ImGui::SameLine(0.0F, 10.0F);
         permCheckbox("Gamepad", core::Permission::Gamepad);
-        ImGui::SameLine(0.0F, 8.0F);
+        ImGui::SameLine(0.0F, 10.0F);
         permCheckbox("Clipboard", core::Permission::Clipboard);
-        ImGui::SameLine(0.0F, 8.0F);
+        ImGui::SameLine(0.0F, 10.0F);
         permCheckbox("Voice", core::Permission::Voice);
-
-        ImGui::Spacing();
-        if (snapshot.emergencyInputKilled) {
-            ImGui::TextColored(ImVec4(0.95F, 0.28F, 0.28F, 1.0F),
-                               "EMERGENCY INPUT KILL ACTIVE — REMOTE INPUT HALTED (%s)",
-                               snapshot.config.host.killSwitchChord.c_str());
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14F, 0.56F, 0.28F, 1.0F));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18F, 0.68F, 0.34F, 1.0F));
-            if (ImGui::Button("Resume Remote Input", ImVec2(200.0F, 30.0F))) {
-                UiCommand cmd{};
-                cmd.kind = UiCommandKind::ResumeRemoteInput;
-                pushCommand(std::move(cmd));
-            }
-            ImGui::PopStyleColor(2);
-        } else {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.78F, 0.14F, 0.16F, 1.0F));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90F, 0.20F, 0.22F, 1.0F));
-            if (ImGui::Button("KILL REMOTE INPUT", ImVec2(200.0F, 30.0F))) {
-                UiCommand cmd{};
-                cmd.kind = UiCommandKind::TriggerEmergencyKillSwitch;
-                pushCommand(std::move(cmd));
-            }
-            ImGui::PopStyleColor(2);
-        }
-        ImGui::SameLine(0.0F, 8.0F);
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55F, 0.10F, 0.12F, 1.0F));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72F, 0.16F, 0.18F, 1.0F));
-        if (ImGui::Button("Terminate All Sessions", ImVec2(200.0F, 30.0F))) {
-            UiCommand cmd{};
-            cmd.kind = UiCommandKind::TerminateAllSessions;
-            pushCommand(std::move(cmd));
-        }
-        ImGui::PopStyleColor(2);
-        if (!snapshot.config.host.killSwitchChord.empty()) {
-            ImGui::SameLine(0.0F, 10.0F);
-            ImGui::TextDisabled("Hotkey: %s", snapshot.config.host.killSwitchChord.c_str());
-        }
         ImGui::EndChild();
 
         ImGui::Spacing();
 
-        // Trusted Devices Management Table
+        // Trusted & Known Devices Management Table
         ImGui::BeginChild("##HostTrustedCard", ImVec2(0.0F, 0.0F), true);
         ImGui::TextColored(toImVec4(pal.accent), "Trusted Guests (%zu)",
                            snapshot.trustedDevices.size());
@@ -530,23 +691,34 @@ struct UnifiedAppShell::Impl {
 
         if (snapshot.trustedDevices.empty()) {
             ImGui::TextDisabled(
-                "No trusted Guests paired yet. Paired devices appear here for one-click "
+                "No trusted Guests paired yet. Paired devices appear here for unattended "
                 "reconnect and instant revocation.");
-        } else if (ImGui::BeginTable("##TrustedTable", 3,
+        } else if (ImGui::BeginTable("##TrustedTable", 4,
                                      ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
                                          ImGuiTableFlags_SizingStretchProp)) {
             ImGui::TableSetupColumn("Device Name");
             ImGui::TableSetupColumn("Visual Fingerprint");
+            ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 130.0F);
             ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 120.0F);
             ImGui::TableHeadersRow();
 
             for (std::size_t i = 0U; i < snapshot.trustedDevices.size(); ++i) {
                 const auto& dev = snapshot.trustedDevices[i];
+                const bool activeThisDev = isGuestConnected &&
+                                           !snapshot.activeGuestDeviceId.isZero() &&
+                                           dev.deviceId == snapshot.activeGuestDeviceId;
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(dev.deviceName.c_str());
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(dev.visualFingerprint.c_str());
+                ImGui::TableNextColumn();
+                if (activeThisDev) {
+                    ImGui::TextColored(ImVec4(0.28F, 0.88F, 0.48F, 1.0F), "Connected (Slot P%u)",
+                                       snapshot.hostActiveGuestSlot);
+                } else {
+                    ImGui::TextDisabled("Trusted / Idle");
+                }
                 ImGui::TableNextColumn();
                 ImGui::PushID(static_cast<int>(i));
                 if (ImGui::SmallButton("Revoke & Drop")) {
@@ -560,6 +732,88 @@ struct UnifiedAppShell::Impl {
             ImGui::EndTable();
         }
         ImGui::EndChild();
+    }
+
+    void drawIncomingApprovalModal() {
+        if (!snapshot.pendingApproval.has_value()) {
+            activeApprovalRequestId = 0U;
+            return;
+        }
+        const auto& req = *snapshot.pendingApproval;
+        constexpr const char* kModalTitle = "Incoming Connection Request##ApprovalModal";
+        if (activeApprovalRequestId != req.requestId) {
+            activeApprovalRequestId = req.requestId;
+            approvalPresetIndex = 0;
+            approvalAlwaysTrust = false;
+            ImGui::OpenPopup(kModalTitle);
+        }
+
+        if (ImGui::BeginPopupModal(kModalTitle, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            const std::int64_t nowUs = core::nowUs();
+            const double remainSec =
+                std::max(0.0, static_cast<double>(req.expiresAtUs - nowUs) / 1e6);
+            const double totalSec =
+                std::max(1.0, static_cast<double>(req.expiresAtUs - req.requestedAtUs) / 1e6);
+
+            ImGui::TextColored(ImVec4(0.95F, 0.68F, 0.16F, 1.0F), "Guest '%s' wants to connect",
+                               req.guestName.c_str());
+            if (!req.visualFingerprint.empty()) {
+                ImGui::Text("Fingerprint: %s", req.visualFingerprint.c_str());
+            }
+            ImGui::TextDisabled("Trust: %s   |   Expires in %.0f s",
+                                req.isTrustedDevice ? "Verified Trusted Device" : "Session Peer",
+                                remainSec);
+            ImGui::ProgressBar(static_cast<float>(std::clamp(remainSec / totalSec, 0.0, 1.0)),
+                               ImVec2(360.0F, 8.0F), "");
+
+            ImGui::Spacing();
+            const char* presetLabels[] = {
+                "Co-Op (Screen + Audio + Gamepad)",
+                "Spectator Only (Screen + Audio)",
+                "Full Control (Screen + Audio + KBM + Gamepad)",
+            };
+            ImGui::SetNextItemWidth(360.0F);
+            ImGui::Combo("Initial Permissions", &approvalPresetIndex, presetLabels, 3);
+            ImGui::Checkbox("Allow future connections from trusted devices unattended",
+                            &approvalAlwaysTrust);
+
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14F, 0.56F, 0.28F, 1.0F));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18F, 0.68F, 0.34F, 1.0F));
+            if (ImGui::Button("Approve Connection", ImVec2(175.0F, 32.0F))) {
+                core::PermissionFlags chosen = core::PermissionFlags::coOpGaming();
+                if (approvalPresetIndex == 1) {
+                    chosen = core::PermissionFlags::spectatorOnly();
+                } else if (approvalPresetIndex == 2) {
+                    chosen = core::PermissionFlags::fullRemoteGaming();
+                }
+                UiCommand cmd{};
+                cmd.kind = UiCommandKind::ResolveConnectionApproval;
+                cmd.requestId = req.requestId;
+                cmd.flag = true;
+                cmd.secondaryFlag = approvalAlwaysTrust;
+                cmd.permissionMask = chosen.raw();
+                pushCommand(std::move(cmd));
+                snapshot.pendingApproval.reset();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::PopStyleColor(2);
+
+            ImGui::SameLine(0.0F, 10.0F);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.74F, 0.16F, 0.18F, 1.0F));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88F, 0.22F, 0.24F, 1.0F));
+            if (ImGui::Button("Reject", ImVec2(175.0F, 32.0F))) {
+                UiCommand cmd{};
+                cmd.kind = UiCommandKind::ResolveConnectionApproval;
+                cmd.requestId = req.requestId;
+                cmd.flag = false;
+                pushCommand(std::move(cmd));
+                snapshot.pendingApproval.reset();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::PopStyleColor(2);
+            ImGui::EndPopup();
+        }
     }
 
     void drawGuestWorkspace(const ModePalette& pal) {
@@ -814,6 +1068,8 @@ struct UnifiedAppShell::Impl {
         ImGui::Checkbox("Allow VRR / Immediate Tearing", &draftConfig.quality.allowTearingVrr);
         ImGui::Checkbox("Prefer Lossless Raw PCM Audio", &draftConfig.quality.preferLosslessAudio);
         ImGui::Checkbox("Prefer Direct LAN (Zero Server)", &draftConfig.network.preferLanDirect);
+        ImGui::Checkbox("Allow Trusted Guests Unattended",
+                        &draftConfig.host.allowUnattendedTrusted);
         ImGui::Checkbox("Minimize to System Tray on Close", &draftMinimizeToTray);
 
         ImGui::Spacing();
@@ -902,6 +1158,8 @@ struct UnifiedAppShell::Impl {
             ImGui::SameLine(0.0F, 12.0F);
             drawSettingsDrawer();
         }
+
+        drawIncomingApprovalModal();
 
         ImGui::End();
         ImGui::Render();

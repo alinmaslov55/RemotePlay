@@ -43,12 +43,19 @@ core::Status LiveHostEngine::start(const HostStartOptions& options) {
     sessCfg.audioTargetProcessId = options.config.host.audioTargetProcessId;
     sessCfg.enableInputInjection = true;
     sessCfg.initialPermissions = options.config.host.defaultPermissions;
+    sessCfg.allowUnattendedTrusted = options.config.host.allowUnattendedTrusted;
     sessCfg.gameFocusGuard = options.config.host.gameFocusGuard;
 
     HostSessionDependencies deps{};
     deps.hostIdentity = config_.hostIdentity;
     deps.pairingCodeManager = config_.pairingCodeManager;
     deps.trustedDeviceStore = config_.trustedDeviceStore;
+    {
+        std::lock_guard<std::mutex> alock(approvalMutex_);
+        if (incomingApprovalCallback_) {
+            deps.incomingApprovalHandler = incomingApprovalCallback_;
+        }
+    }
 
     // Auto-generate an initial 8-char expiring pairing code so Guests can pair right away.
     cachedPairingCode_.clear();
@@ -153,12 +160,21 @@ HostRuntimeSnapshot LiveHostEngine::runtimeSnapshot() const {
         snap.signalingPort = session_->signalingPort();
         snap.activeGuestDeviceId = st.activeGuestDeviceId;
         snap.activeGuestName = st.activeGuestName;
+        snap.activeGuestVisualFingerprint = st.activeGuestVisualFingerprint;
         snap.activePermissionsMask = st.activePermissionsMask;
         snap.emergencyInputKilled = st.emergencyInputKilled;
+        snap.sessionStartedAtUs = st.sessionStartedAtUs;
+        snap.transportRoute = st.transportRoute;
+        snap.rttMs = st.rttMs;
+        snap.activeGuestSlot = st.activeGuestSlot;
+        snap.activeGuestTrusted = st.activeGuestTrusted;
         snap.activeCodecSummary = st.activeCodecSummary;
         snap.lastExplanation = st.lastExplanation;
         snap.framesCaptured = st.framesCaptured;
         snap.framesEncoded = st.framesEncoded;
+        snap.encodedBytesTotal = st.encodedBytesTotal;
+        snap.audioFramesSent = st.audioFramesSent;
+        snap.inputPacketsDroppedByPermission = st.inputPacketsDroppedByPermission;
         snap.droppedFrames = st.mailboxDroppedFrames;
     }
     if (config_.pairingCodeManager) {
@@ -249,6 +265,25 @@ void LiveHostEngine::updateKillSwitchChord(std::string chord) {
 void LiveHostEngine::setEmergencyKillAlertCallback(EmergencyKillAlertCallback cb) {
     std::lock_guard<std::mutex> lock(alertMutex_);
     alertCallback_ = std::move(cb);
+}
+
+void LiveHostEngine::disconnectActiveGuest(std::string_view reason) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (session_) {
+        session_->disconnectActiveGuest(reason);
+    }
+}
+
+void LiveHostEngine::setAllowUnattendedTrusted(bool allow) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (session_) {
+        session_->setAllowUnattendedTrusted(allow);
+    }
+}
+
+void LiveHostEngine::setIncomingApprovalCallback(IncomingApprovalCallback cb) {
+    std::lock_guard<std::mutex> lock(approvalMutex_);
+    incomingApprovalCallback_ = std::move(cb);
 }
 
 void LiveHostEngine::startHotkeyMonitorIfEnabled(std::string chord) {

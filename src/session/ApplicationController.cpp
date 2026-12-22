@@ -212,6 +212,53 @@ const core::AppConfig& ApplicationController::appConfig() const noexcept {
 void ApplicationController::updateAppConfig(core::AppConfig newConfig) {
     std::scoped_lock lock(mutex_);
     appConfig_ = std::move(newConfig);
+    if (hostEngine_) {
+        hostEngine_->setAllowUnattendedTrusted(appConfig_.host.allowUnattendedTrusted);
+        hostEngine_->updateKillSwitchChord(appConfig_.host.killSwitchChord);
+    }
+}
+
+core::Status ApplicationController::setHostOnline(bool online) {
+    ModeChangedCallback cb;
+    AppMode previousMode = AppMode::Idle;
+    AppMode finalMode = AppMode::Idle;
+    core::Status status;
+
+    {
+        std::scoped_lock lock(mutex_);
+        if (currentMode_ != AppMode::Host) {
+            if (!online) {
+                return {};
+            }
+            previousMode = currentMode_;
+            status = switchModeLocked(AppMode::Host);
+            finalMode = currentMode_;
+            if (status.has_value() && previousMode != finalMode) {
+                cb = modeChangedCallback_;
+            }
+        } else if (!online) {
+            if (hostEngine_) {
+                hostEngine_->stop();
+                hostEngine_.reset();
+            }
+            RP_LOG_INFO(core::LogCategory::Session,
+                        "Host toggled OFFLINE (Host Control Center remains active with 0 sockets/"
+                        "GPU handles)");
+        } else if (!hostEngine_ || !hostEngine_->isRunning()) {
+            hostEngine_.reset();
+            status = startHostEngineLocked();
+        }
+    }
+
+    if (cb && previousMode != finalMode) {
+        cb(previousMode, finalMode);
+    }
+    return status;
+}
+
+bool ApplicationController::isHostOnline() const noexcept {
+    std::scoped_lock lock(mutex_);
+    return currentMode_ == AppMode::Host && hostEngine_ != nullptr && hostEngine_->isRunning();
 }
 
 void ApplicationController::setActiveHostPermissions(core::PermissionFlags flags) {
@@ -280,6 +327,29 @@ void ApplicationController::setEmergencyKillAlertCallback(EmergencyKillAlertCall
     }
 }
 
+void ApplicationController::setIncomingApprovalCallback(IncomingApprovalCallback callback) {
+    std::scoped_lock lock(mutex_);
+    incomingApprovalCallback_ = std::move(callback);
+    if (hostEngine_) {
+        hostEngine_->setIncomingApprovalCallback(incomingApprovalCallback_);
+    }
+}
+
+void ApplicationController::disconnectActiveHostGuest(std::string_view reason) noexcept {
+    std::scoped_lock lock(mutex_);
+    if (hostEngine_) {
+        hostEngine_->disconnectActiveGuest(reason);
+    }
+}
+
+void ApplicationController::setAllowUnattendedTrusted(bool allow) {
+    std::scoped_lock lock(mutex_);
+    appConfig_.host.allowUnattendedTrusted = allow;
+    if (hostEngine_) {
+        hostEngine_->setAllowUnattendedTrusted(allow);
+    }
+}
+
 host::HostRuntimeSnapshot ApplicationController::hostRuntimeSnapshot() const {
     std::scoped_lock lock(mutex_);
     if (!hostEngine_) {
@@ -302,25 +372,7 @@ core::Status ApplicationController::switchModeLocked(AppMode targetMode) {
 
     // Step 2: Instantiate and start the target mode engine.
     if (targetMode == AppMode::Host) {
-        hostEngine_ = hostFactory_();
-        if (!hostEngine_) {
-            return core::makeError(core::ErrorCode::InternalError,
-                                   "HostEngineFactory returned null");
-        }
-        if (emergencyKillAlertCallback_) {
-            hostEngine_->setEmergencyKillAlertCallback(emergencyKillAlertCallback_);
-        }
-
-        host::HostStartOptions opts{};
-        opts.config = appConfig_;
-        opts.localDeviceId = localDeviceId_;
-        opts.headless = cliOptions_.headlessHost;
-        opts.allowLoopback = cliOptions_.allowLoopback;
-
-        auto st = hostEngine_->start(opts);
-        if (!st.has_value()) {
-            hostEngine_->stop();
-            hostEngine_.reset();
+        if (auto st = startHostEngineLocked(); !st.has_value()) {
             return st;
         }
         currentMode_ = AppMode::Host;
@@ -349,6 +401,33 @@ core::Status ApplicationController::switchModeLocked(AppMode targetMode) {
                                .count();
     RP_LOG_INFO(core::LogCategory::Session, "Mode switched {} -> {} in {} us",
                 appModeName(fromMode), appModeName(currentMode_), elapsedUs);
+    return {};
+}
+
+core::Status ApplicationController::startHostEngineLocked() {
+    hostEngine_ = hostFactory_();
+    if (!hostEngine_) {
+        return core::makeError(core::ErrorCode::InternalError, "HostEngineFactory returned null");
+    }
+    if (emergencyKillAlertCallback_) {
+        hostEngine_->setEmergencyKillAlertCallback(emergencyKillAlertCallback_);
+    }
+    if (incomingApprovalCallback_) {
+        hostEngine_->setIncomingApprovalCallback(incomingApprovalCallback_);
+    }
+
+    host::HostStartOptions opts{};
+    opts.config = appConfig_;
+    opts.localDeviceId = localDeviceId_;
+    opts.headless = cliOptions_.headlessHost;
+    opts.allowLoopback = cliOptions_.allowLoopback;
+
+    auto st = hostEngine_->start(opts);
+    if (!st.has_value()) {
+        hostEngine_->stop();
+        hostEngine_.reset();
+        return st;
+    }
     return {};
 }
 

@@ -4,15 +4,28 @@
 #include "remoteplay/core/Ids.hpp"
 #include "remoteplay/core/MpscQueue.hpp"
 #include "remoteplay/core/TripleBufferMailbox.hpp"
+#include "remoteplay/host/HostEngine.hpp"
 #include "remoteplay/protocol/SessionControlProtocol.hpp"
 #include "remoteplay/session/SessionStub.hpp"
 #include "remoteplay/ui/GuestStreamViewport.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace remoteplay::ui {
+
+/// Pending incoming Guest connection request awaiting Host approval modal.
+struct UiPendingApprovalEntry {
+    std::uint64_t requestId{0U};
+    core::DeviceId guestDeviceId{};
+    std::string guestName{};
+    std::string visualFingerprint{};
+    bool isTrustedDevice{false};
+    std::int64_t requestedAtUs{0};
+    std::int64_t expiresAtUs{0};
+};
 
 /// Immutable UI projection of a paired & trusted Guest device shown in Host Mode.
 struct UiTrustedDeviceEntry {
@@ -58,15 +71,28 @@ struct UiStateSnapshot {
     std::string profileName{"default"};
 
     // Host Mode fields
+    bool hostOnline{false};
+    bool hostAllowUnattendedTrusted{false};
     std::string activePairingCode{};
     std::int64_t pairingCreatedAtUs{0};
     std::int64_t pairingExpiresAtUs{0};
+    std::uint32_t pairingRemainingAttempts{0U};
     std::uint16_t hostSignalingPort{0U};
     bool killSwitchArmed{false};
     bool emergencyInputKilled{false};
     std::string activeGuestName{};
+    std::string hostActiveGuestVisualFingerprint{};
     core::DeviceId activeGuestDeviceId{};
+    bool hostActiveGuestTrusted{false};
+    std::uint8_t hostActiveGuestSlot{1U};
+    std::int64_t hostSessionStartedAtUs{0};
+    host::TransportRouteKind hostTransportRoute{host::TransportRouteKind::Unknown};
+    std::uint32_t hostRttMs{0U};
+    std::uint64_t hostFramesEncoded{0U};
+    std::uint64_t hostAudioFramesSent{0U};
+    std::uint64_t hostInputPacketsDropped{0U};
     std::uint32_t hostActivePermissionsMask{0U};
+    std::optional<UiPendingApprovalEntry> pendingApproval{};
     std::vector<UiTrustedDeviceEntry> trustedDevices{};
 
     // Guest Mode fields
@@ -99,10 +125,14 @@ enum class UiCommandKind : std::uint8_t {
     SwitchToIdle,
     SwitchToHost,
     SwitchToGuest,
+    SetHostOnline,
+    SetAllowUnattendedTrusted,
     RegeneratePairingCode,
     InvalidatePairingCode,
     RevokeTrustedDevice,
     SetGuestPermissions,
+    DisconnectActiveGuest,
+    ResolveConnectionApproval,
     RefreshLanHosts,
     ForgetSavedHost,
     SetViewportDisplayMode,
@@ -129,8 +159,11 @@ struct UiCommand {
     std::string expectedTlsFingerprint{};
     core::AppConfig updatedConfig{};
     std::uint32_t permissionMask{0U};
+    std::uint64_t requestId{0U};
     ViewportDisplayMode viewportMode{ViewportDisplayMode::Windowed};
     bool minimizeToTrayOnClose{true};
+    bool flag{false};
+    bool secondaryFlag{false};
 };
 
 /// Lock-free bidirectional bridge decoupling real-time engine threads from the SDL3/ImGui UI:

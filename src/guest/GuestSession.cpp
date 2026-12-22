@@ -825,6 +825,8 @@ struct GuestSession::Impl {
         network::LanSignalingClientConfig cliCfg{};
         cliCfg.hostAddress = std::string(hostAddress);
         cliCfg.hostPort = hostPort;
+        cliCfg.connectTimeoutMs = 2000U;
+        cliCfg.ioTimeoutMs = 35000U;
         cliCfg.expectedHostTlsFingerprintSha256 = std::move(expectedTlsFp);
 
         auto ansRes = network::LanDirectSignalingClient::exchangeOffer(cliCfg, lanOffer);

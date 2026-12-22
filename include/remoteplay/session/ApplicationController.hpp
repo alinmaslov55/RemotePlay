@@ -22,6 +22,7 @@ using HostEngineFactory = std::function<std::unique_ptr<host::IHostEngine>()>;
 using GuestEngineFactory = std::function<std::unique_ptr<guest::IGuestEngine>()>;
 using ModeChangedCallback = std::function<void(AppMode oldMode, AppMode newMode)>;
 using EmergencyKillAlertCallback = host::IHostEngine::EmergencyKillAlertCallback;
+using IncomingApprovalCallback = host::IHostEngine::IncomingApprovalCallback;
 
 /// Runtime configuration for constructing ApplicationController.
 struct ApplicationRuntimeConfig {
@@ -77,17 +78,23 @@ public:
     [[nodiscard]] bool allowLoopback() const noexcept;
     [[nodiscard]] const core::AppConfig& appConfig() const noexcept;
     void updateAppConfig(core::AppConfig newConfig);
+    [[nodiscard]] core::Status setHostOnline(bool online);
+    [[nodiscard]] bool isHostOnline() const noexcept;
     void setActiveHostPermissions(core::PermissionFlags flags);
     void setGuestPermissions(const core::DeviceId& guestId, core::PermissionFlags flags);
     void triggerEmergencyInputKill() noexcept;
     void resumeRemoteInput() noexcept;
     void terminateAllSessions() noexcept;
+    void disconnectActiveHostGuest(std::string_view reason = "Terminated by Host") noexcept;
+    void setAllowUnattendedTrusted(bool allow);
     void updateHostKillSwitchChord(std::string chord);
     void setEmergencyKillAlertCallback(EmergencyKillAlertCallback callback);
+    void setIncomingApprovalCallback(IncomingApprovalCallback callback);
     [[nodiscard]] host::HostRuntimeSnapshot hostRuntimeSnapshot() const;
 
 private:
     [[nodiscard]] core::Status switchModeLocked(AppMode targetMode);
+    [[nodiscard]] core::Status startHostEngineLocked();
     [[nodiscard]] core::Status
     validateConnectTargetLocked(const guest::ConnectTarget& target) const;
     void teardownActiveEngineLocked() noexcept;
@@ -100,6 +107,7 @@ private:
     GuestEngineFactory guestFactory_{};
     ModeChangedCallback modeChangedCallback_{};
     EmergencyKillAlertCallback emergencyKillAlertCallback_{};
+    IncomingApprovalCallback incomingApprovalCallback_{};
 
     AppMode currentMode_{AppMode::Idle};
     std::unique_ptr<host::IHostEngine> hostEngine_{};

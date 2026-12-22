@@ -20,6 +20,7 @@
 #include "remoteplay/security/PermissionManager.hpp"
 #include "remoteplay/security/TrustedDeviceStore.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -30,6 +31,47 @@
 #include <vector>
 
 namespace remoteplay::host {
+
+enum class TransportRouteKind : std::uint8_t {
+    Unknown = 0,
+    DirectLanP2P = 1,
+    DirectWanP2P = 2,
+    TurnRelay = 3,
+};
+
+[[nodiscard]] constexpr std::string_view transportRouteKindName(TransportRouteKind kind) noexcept {
+    switch (kind) {
+    case TransportRouteKind::DirectLanP2P:
+        return "P2P LAN";
+    case TransportRouteKind::DirectWanP2P:
+        return "P2P WAN";
+    case TransportRouteKind::TurnRelay:
+        return "TURN Relay";
+    case TransportRouteKind::Unknown:
+        break;
+    }
+    return "Connecting";
+}
+
+struct IncomingConnectionRequest {
+    std::uint64_t requestId{0U};
+    core::DeviceId guestDeviceId{};
+    std::string guestName{};
+    std::string visualFingerprint{};
+    bool isTrustedDevice{false};
+    std::int64_t requestedAtUs{0};
+    std::int64_t expiresAtUs{0};
+};
+
+struct IncomingApprovalDecision {
+    bool approved{false};
+    bool allowUnattendedFuture{false};
+    std::optional<core::PermissionFlags> initialPermissions{};
+    std::string rejectReason{"Connection declined by Host"};
+};
+
+using IncomingApprovalHandler =
+    std::function<IncomingApprovalDecision(const IncomingConnectionRequest&)>;
 
 /// Injectable media & input components for HostSession.
 /// Any omitted component defaults to the platform-native Phase 1 Windows implementation.
@@ -50,6 +92,7 @@ struct HostSessionDependencies {
     std::shared_ptr<security::PairingCodeManager> pairingCodeManager{};
     std::shared_ptr<security::TrustedDeviceStore> trustedDeviceStore{};
     std::shared_ptr<security::PermissionManager> permissionManager{};
+    IncomingApprovalHandler incomingApprovalHandler{};
 };
 
 /// Configuration for a single Host streaming session lifecycle.
@@ -75,6 +118,8 @@ struct HostSessionConfig {
     std::uint32_t audioTargetProcessId{0U};
     bool enableInputInjection{true};
     core::PermissionFlags initialPermissions{core::PermissionFlags::coOpGaming()};
+    bool allowUnattendedTrusted{false};
+    std::uint32_t incomingApprovalTimeoutMs{30000U};
     bool gameFocusGuard{false};
     std::uint32_t targetGameProcessId{0U};
 };
@@ -84,6 +129,7 @@ struct HostSessionStats {
     std::uint32_t reconfigureEpoch{0U};
     std::uint64_t framesCaptured{0U};
     std::uint64_t framesEncoded{0U};
+    std::uint64_t encodedBytesTotal{0U};
     std::uint64_t audioFramesSent{0U};
     std::uint64_t videoFramesSuppressedByPermission{0U};
     std::uint64_t audioFramesMutedByPermission{0U};
@@ -96,6 +142,12 @@ struct HostSessionStats {
     std::uint64_t rpiCount{0U};
     std::size_t activeThreads{0U};
     std::size_t activeResources{0U};
+    std::int64_t sessionStartedAtUs{0};
+    TransportRouteKind transportRoute{TransportRouteKind::Unknown};
+    std::uint32_t rttMs{0U};
+    std::uint8_t activeGuestSlot{1U};
+    bool activeGuestTrusted{false};
+    std::string activeGuestVisualFingerprint{};
     std::string activeGuestName{};
     std::string activeCodecSummary{};
     std::string lastExplanation{};
@@ -146,6 +198,13 @@ public:
     /// and notifying the Guest of revoked input permissions.
     void triggerEmergencyInputKillSwitch() noexcept;
     void clearEmergencyInputKillSwitch() noexcept;
+
+    /// Disconnects only the currently active Guest immediately (< 10 ms enforcement), releasing
+    /// held inputs cleanly while keeping the Host signaling/advertising online.
+    void disconnectActiveGuest(std::string_view reason = "Terminated by Host") noexcept;
+
+    /// Updates unattended trusted Guest auto-approval policy dynamically at runtime.
+    void setAllowUnattendedTrusted(bool allow) noexcept;
 
     /// Gracefully notifies peer (if connected), stops all worker threads, releases GPU/network
     /// resources in strict reverse dependency order, and transitions to Terminated.

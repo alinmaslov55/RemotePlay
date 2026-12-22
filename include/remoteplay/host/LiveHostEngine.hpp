@@ -49,8 +49,11 @@ public:
     void triggerEmergencyInputKill() noexcept override;
     void resumeRemoteInput() noexcept override;
     void terminateAllSessions() noexcept override;
+    void disconnectActiveGuest(std::string_view reason = "Terminated by Host") noexcept override;
+    void setAllowUnattendedTrusted(bool allow) noexcept override;
     void updateKillSwitchChord(std::string chord) override;
     void setEmergencyKillAlertCallback(EmergencyKillAlertCallback cb) override;
+    void setIncomingApprovalCallback(IncomingApprovalCallback cb) override;
     [[nodiscard]] std::shared_ptr<security::PermissionManager> permissionManager() const noexcept;
 
     [[nodiscard]] std::string tlsFingerprintSha256() const;
@@ -70,6 +73,8 @@ private:
     input::GlobalHotkeyMonitor hotkeyMonitor_{};
     mutable std::mutex alertMutex_{};
     EmergencyKillAlertCallback alertCallback_{};
+    mutable std::mutex approvalMutex_{};
+    IncomingApprovalCallback incomingApprovalCallback_{};
 };
 
 } // namespace remoteplay::host

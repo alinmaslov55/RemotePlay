@@ -101,6 +101,11 @@ struct HostSession::Impl {
     std::uint32_t pendingAckEpoch{0U};
     std::optional<core::DeviceId> activeGuestDeviceId{};
     std::string activeGuestName{};
+    std::string activeGuestVisualFingerprint{};
+    bool activeGuestTrusted{false};
+    std::int64_t sessionStartedAtUs{0};
+    std::atomic<bool> allowUnattendedTrusted{false};
+    std::atomic<std::uint64_t> nextApprovalReqId{1U};
     std::uint64_t revocationListenerId{0U};
     std::uint64_t permissionListenerId{0U};
 
@@ -111,11 +116,13 @@ struct HostSession::Impl {
 
     // Snapshot guard for cross-thread getters
     mutable std::mutex stateMutex{};
+    mutable std::mutex sessionResetMutex{};
+    mutable std::mutex peerMutex{};
 
     // Networking stack
     network::LanDirectSignalingServer signalingServer{};
     network::LanHostAdvertiser advertiser{};
-    std::unique_ptr<network::PeerConnection> peerConnection{};
+    std::shared_ptr<network::PeerConnection> peerConnection{};
     mutable std::mutex videoTrackMutex{};
     std::shared_ptr<network::MediaTrack> videoTrack{};
     network::DataChannelMultiplexer dataMux{};
@@ -244,6 +251,7 @@ struct HostSession::Impl {
     // Telemetry counters
     std::atomic<std::uint64_t> framesCaptured{0U};
     std::atomic<std::uint64_t> framesEncoded{0U};
+    std::atomic<std::uint64_t> encodedBytesTotal{0U};
     std::atomic<std::uint64_t> audioFramesSent{0U};
     std::atomic<std::uint64_t> pliCount{0U};
     std::atomic<std::uint64_t> rpiCount{0U};
@@ -479,6 +487,10 @@ struct HostSession::Impl {
     }
 
     void startStreamingWorkers() {
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            sessionStartedAtUs = core::nowUs();
+        }
         forceIdrRequested.store(true, std::memory_order_release);
         if (deps.videoEncoder) {
             deps.videoEncoder->requestIdr();
@@ -617,6 +629,7 @@ struct HostSession::Impl {
                         return;
                     }
                     (void)mediaSender.sendVideoFrame(pkt);
+                    encodedBytesTotal.fetch_add(pkt.payload.size(), std::memory_order_relaxed);
                     framesEncoded.fetch_add(1U, std::memory_order_relaxed);
                 });
             if (!encSt.has_value()) {
@@ -684,10 +697,19 @@ struct HostSession::Impl {
 
     void resetActiveGuestSessionToListening(std::string_view reason, bool sendDisconnectToGuest,
                                             std::uint16_t disconnectCode = 0U) noexcept {
+        std::lock_guard<std::mutex> resetLock(sessionResetMutex);
+        streamingActive.store(false, std::memory_order_release);
+        captureSignal.notifyAll();
         stopStreamingWorkers();
         if (deps.inputInjector) {
             std::lock_guard<std::mutex> lock(inputMutex);
             inputReconciler.releaseAll(*deps.inputInjector);
+        }
+        for (auto& pad : deps.virtualGamepads) {
+            if (pad && pad->isConnected()) {
+                (void)pad->updateState(input::GamepadStateInput{});
+                pad->disconnect();
+            }
         }
         if (sendDisconnectToGuest && dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
             (void)dataMux.sendDisconnectImmediate(disconnectCode);
@@ -710,9 +732,15 @@ struct HostSession::Impl {
             }
         }
         dataMux.shutdown();
-        if (peerConnection) {
-            peerConnection->close();
-            peerConnection.reset();
+        {
+            std::shared_ptr<network::PeerConnection> oldPc;
+            {
+                std::lock_guard<std::mutex> plock(peerMutex);
+                oldPc = std::move(peerConnection);
+            }
+            if (oldPc) {
+                oldPc->close();
+            }
         }
         channelsOpen.store(false, std::memory_order_release);
         trackOpen.store(false, std::memory_order_release);
@@ -724,6 +752,9 @@ struct HostSession::Impl {
             std::lock_guard<std::mutex> lock(stateMutex);
             activeGuestDeviceId.reset();
             activeGuestName.clear();
+            activeGuestVisualFingerprint.clear();
+            activeGuestTrusted = false;
+            sessionStartedAtUs = 0;
             lastGuestCaps.reset();
             negotiated.reset();
             lastExplanation = std::string(reason);
@@ -936,6 +967,8 @@ struct HostSession::Impl {
         }
 
         std::optional<std::string> pinnedGuestDtlsFp;
+        std::string guestVisualFp;
+        bool guestTrusted = false;
         if (config.requireTrustedOrPairing) {
             if (!deps.trustedDeviceStore) {
                 ans.accepted = false;
@@ -956,7 +989,47 @@ struct HostSession::Impl {
                 return ans;
             }
             pinnedGuestDtlsFp = trustRes->dtlsFingerprintSha256;
+            guestVisualFp = trustRes->visualFingerprint;
+            guestTrusted = true;
             deps.trustedDeviceStore->recordConnected(offer.guestDeviceId);
+        } else if (offer.offerSdp.fingerprint.has_value()) {
+            guestVisualFp = offer.offerSdp.fingerprint->value;
+        }
+
+        core::PermissionFlags initialPerms = config.initialPermissions;
+        if (!allowUnattendedTrusted.load(std::memory_order_acquire) &&
+            deps.incomingApprovalHandler) {
+            IncomingConnectionRequest req{};
+            req.requestId = nextApprovalReqId.fetch_add(1U, std::memory_order_acq_rel);
+            req.guestDeviceId = offer.guestDeviceId;
+            req.guestName =
+                offer.guestDeviceName.empty() ? "Unknown Guest" : offer.guestDeviceName;
+            req.visualFingerprint = guestVisualFp;
+            req.isTrustedDevice = guestTrusted;
+            req.requestedAtUs = core::nowUs();
+            req.expiresAtUs =
+                req.requestedAtUs +
+                static_cast<std::int64_t>(config.incomingApprovalTimeoutMs) * 1000LL;
+
+            const auto decision = deps.incomingApprovalHandler(req);
+            if (stopping.load(std::memory_order_acquire)) {
+                ans.accepted = false;
+                ans.rejectReason = "HostSession is stopping";
+                return ans;
+            }
+            if (!decision.approved) {
+                ans.accepted = false;
+                ans.rejectReason = decision.rejectReason.empty()
+                                       ? std::string("Connection declined by Host")
+                                       : decision.rejectReason;
+                return ans;
+            }
+            if (decision.allowUnattendedFuture) {
+                allowUnattendedTrusted.store(true, std::memory_order_release);
+            }
+            if (decision.initialPermissions.has_value()) {
+                initialPerms = *decision.initialPermissions;
+            }
         }
 
         // Transition DiscoveringOrSignaling -> Handshaking
@@ -988,7 +1061,7 @@ struct HostSession::Impl {
             return ans;
         }
 
-        auto pc = std::move(*pcRes);
+        std::shared_ptr<network::PeerConnection> pc(std::move(*pcRes));
         channelsOpen.store(false, std::memory_order_release);
         trackOpen.store(false, std::memory_order_release);
         offerSentForSession.store(false, std::memory_order_release);
@@ -1062,15 +1135,21 @@ struct HostSession::Impl {
             return ans;
         }
 
-        peerConnection = std::move(pc);
+        {
+            std::lock_guard<std::mutex> plock(peerMutex);
+            peerConnection = std::move(pc);
+        }
         if (deps.permissionManager) {
-            (void)deps.permissionManager->bindActiveGuest(offer.guestDeviceId,
-                                                          config.initialPermissions);
+            (void)deps.permissionManager->bindActiveGuest(offer.guestDeviceId, initialPerms);
+            (void)deps.permissionManager->setPermissions(initialPerms);
         }
         {
             std::lock_guard<std::mutex> lock(stateMutex);
             activeGuestDeviceId = offer.guestDeviceId;
-            activeGuestName = offer.guestDeviceName;
+            activeGuestName =
+                offer.guestDeviceName.empty() ? "Connected Guest" : offer.guestDeviceName;
+            activeGuestVisualFingerprint = std::move(guestVisualFp);
+            activeGuestTrusted = guestTrusted;
         }
         ans.accepted = true;
         ans.answerSdp = std::move(gathered->description);
@@ -1130,9 +1209,15 @@ struct HostSession::Impl {
             }
         }
         dataMux.shutdown();
-        if (peerConnection) {
-            peerConnection->close();
-            peerConnection.reset();
+        {
+            std::shared_ptr<network::PeerConnection> pcToClose;
+            {
+                std::lock_guard<std::mutex> plock(peerMutex);
+                pcToClose = std::move(peerConnection);
+            }
+            if (pcToClose) {
+                pcToClose->close();
+            }
         }
 
         // 5. Release remote input injector failsafe & unplug any virtual gamepads
@@ -1223,6 +1308,7 @@ core::Status HostSession::start(const HostSessionConfig& config, HostSessionDepe
 
     impl_->stopping.store(false, std::memory_order_release);
     impl_->config = config;
+    impl_->allowUnattendedTrusted.store(config.allowUnattendedTrusted, std::memory_order_release);
     if (impl_->config.sessionId.isZero()) {
         impl_->config.sessionId = generateDefaultSessionId();
     }
@@ -1470,6 +1556,27 @@ void HostSession::clearEmergencyInputKillSwitch() noexcept {
                 "permission policy)");
 }
 
+void HostSession::disconnectActiveGuest(std::string_view reason) noexcept {
+    if (!impl_) {
+        return;
+    }
+    impl_->streamingActive.store(false, std::memory_order_release);
+    impl_->captureSignal.notifyAll();
+    if (impl_->deps.inputInjector) {
+        std::lock_guard<std::mutex> lock(impl_->inputMutex);
+        impl_->inputReconciler.releaseAll(*impl_->deps.inputInjector);
+    }
+    impl_->resetActiveGuestSessionToListening(reason, true);
+    RP_LOG_INFO(core::LogCategory::Session,
+                "Host disconnected active Guest ({}); Host remains online & listening", reason);
+}
+
+void HostSession::setAllowUnattendedTrusted(bool allow) noexcept {
+    if (impl_) {
+        impl_->allowUnattendedTrusted.store(allow, std::memory_order_release);
+    }
+}
+
 void HostSession::stop() noexcept {
     if (impl_) {
         impl_->teardownAll();
@@ -1505,6 +1612,7 @@ HostSessionStats HostSession::stats() const {
     s.reconfigureEpoch = impl_->reconfigureEpoch;
     s.framesCaptured = impl_->framesCaptured.load(std::memory_order_relaxed);
     s.framesEncoded = impl_->framesEncoded.load(std::memory_order_relaxed);
+    s.encodedBytesTotal = impl_->encodedBytesTotal.load(std::memory_order_relaxed);
     s.audioFramesSent = impl_->audioFramesSent.load(std::memory_order_relaxed);
     s.videoFramesSuppressedByPermission =
         impl_->videoFramesSuppressedByPermission.load(std::memory_order_relaxed);
@@ -1524,9 +1632,34 @@ HostSessionStats HostSession::stats() const {
     s.activeThreads = activeThreadCount();
     s.activeResources = activeResourceCount();
     {
+        std::shared_ptr<network::PeerConnection> pcCopy;
+        {
+            std::lock_guard<std::mutex> plock(impl_->peerMutex);
+            pcCopy = impl_->peerConnection;
+        }
+        if (pcCopy) {
+            if (const auto pair = pcCopy->selectedCandidatePair(); pair.has_value()) {
+                if (pair->isRelayed) {
+                    s.transportRoute = TransportRouteKind::TurnRelay;
+                } else if (pair->isDirectLan) {
+                    s.transportRoute = TransportRouteKind::DirectLanP2P;
+                } else {
+                    s.transportRoute = TransportRouteKind::DirectWanP2P;
+                }
+            }
+            const auto pcStats = pcCopy->stats();
+            if (pcStats.rttMs.has_value()) {
+                s.rttMs = *pcStats.rttMs;
+            }
+        }
+    }
+    {
         std::lock_guard<std::mutex> lock(impl_->stateMutex);
         s.activeGuestDeviceId = impl_->activeGuestDeviceId;
         s.activeGuestName = impl_->activeGuestName;
+        s.activeGuestVisualFingerprint = impl_->activeGuestVisualFingerprint;
+        s.activeGuestTrusted = impl_->activeGuestTrusted;
+        s.sessionStartedAtUs = impl_->sessionStartedAtUs;
         s.lastExplanation = impl_->lastExplanation;
         if (impl_->negotiated.has_value()) {
             const auto& vp = impl_->negotiated->videoProfile;
@@ -1576,8 +1709,11 @@ std::size_t HostSession::activeResourceCount() const noexcept {
     if (impl_->advertiser.isRunning()) {
         ++n;
     }
-    if (impl_->peerConnection) {
-        ++n;
+    {
+        std::lock_guard<std::mutex> plock(impl_->peerMutex);
+        if (impl_->peerConnection) {
+            ++n;
+        }
     }
     {
         std::lock_guard<std::mutex> lock(impl_->videoTrackMutex);

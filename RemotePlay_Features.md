@@ -228,7 +228,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `SES-003` | Multi-Guest Session Architecture (Up to 4 Players) & Single-Encode Fan-Out | Host | Phase 7 | P1 | `SES-002`, `ENC-005`, `SEC-003` | `Not Started` |
 | `SES-004` | Host Virtual Display & Auto-Resolution/Refresh Matching | Host | Phase 7 | P2 | `CAP-002`, `SES-001` | `Not Started` |
 | `UIX-001` | Unified SDL3 + Dear ImGui Shell, Host/Guest Mode Switcher & Tray | Dual-Mode | Phase 1 | P0 | `FND-003` | `Done` |
-| `UIX-002` | Host Control Center UI (Guests, Approvals, Live Permissions, Kill Switch) | Host | Phase 2 | P0 | `UIX-001`, `SES-001`, `SEC-004`, `SEC-005` | `Not Started` |
+| `UIX-002` | Host Control Center UI (Guests, Approvals, Live Permissions, Kill Switch) | Host | Phase 2 | P0 | `UIX-001`, `SES-001`, `SEC-004`, `SEC-005` | `Done` |
 | `UIX-003` | Guest Stream Viewport (Embedded DXGI Surface, Fullscreen & Input Grab) | Guest | Phase 1 | P0 | `UIX-001`, `SES-001`, `DEC-003` | `Done` |
 | `UIX-004` | Quality & Performance Settings Panel (Lossless/4:4:4/HDR/Audio Profiles) | Dual-Mode | Phase 3 | P1 | `UIX-001`, `SES-001`, `AUD-002`, `ENC-001` | `Not Started` |
 | `UIX-005` | Real-Time In-Stream Telemetry HUD & Quality Degradation Warnings | Guest | Phase 3 | P1 | `UIX-003`, `TEL-001`, `TEL-002` | `Not Started` |
@@ -928,7 +928,7 @@ flowchart TD
   - Clear visual distinction between Host Mode and Guest Mode at all times.
 
 #### `UIX-002` — Host Control Center UI (Guests, Approvals, Live Permissions & Kill Switch)
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Host` | **Phase:** `Phase 2` | **Priority:** `P0`
 - **Dependencies:** `UIX-001`, `SES-001`, `SEC-004`, `SEC-005` *(wires `SEC-003` approval dialogs in Phase 6)*
 - **What Needs to Be Done:**

@@ -4,6 +4,7 @@
 #include "remoteplay/core/Error.hpp"
 #include "remoteplay/core/Ids.hpp"
 #include "remoteplay/core/Permissions.hpp"
+#include "remoteplay/host/HostSession.hpp"
 #include "remoteplay/input/IInputInjector.hpp"
 #include "remoteplay/input/IVirtualGamepad.hpp"
 #include "remoteplay/media/IAudioCapture.hpp"
@@ -35,13 +36,22 @@ struct HostRuntimeSnapshot {
     std::uint16_t signalingPort{0U};
     std::string activePairingCode{};
     std::string activeGuestName{};
+    std::string activeGuestVisualFingerprint{};
     std::optional<core::DeviceId> activeGuestDeviceId{};
     std::uint32_t activePermissionsMask{0U};
     bool emergencyInputKilled{false};
+    std::int64_t sessionStartedAtUs{0};
+    TransportRouteKind transportRoute{TransportRouteKind::Unknown};
+    std::uint32_t rttMs{0U};
+    std::uint8_t activeGuestSlot{1U};
+    bool activeGuestTrusted{false};
     std::string activeCodecSummary{};
     std::string lastExplanation{};
     std::uint64_t framesCaptured{0U};
     std::uint64_t framesEncoded{0U};
+    std::uint64_t encodedBytesTotal{0U};
+    std::uint64_t audioFramesSent{0U};
+    std::uint64_t inputPacketsDroppedByPermission{0U};
     std::uint64_t droppedFrames{0U};
 };
 
@@ -77,6 +87,7 @@ public:
     }
 
     using EmergencyKillAlertCallback = std::function<void(std::string_view chordUsed, bool killed)>;
+    using IncomingApprovalCallback = IncomingApprovalHandler;
 
     virtual void setActivePermissions(core::PermissionFlags /*flags*/) {}
     virtual void setGuestPermissions(const core::DeviceId& /*guestId*/,
@@ -86,8 +97,12 @@ public:
     virtual void terminateAllSessions() noexcept {
         stop();
     }
+    virtual void
+    disconnectActiveGuest(std::string_view /*reason*/ = "Terminated by Host") noexcept {}
+    virtual void setAllowUnattendedTrusted(bool /*allow*/) noexcept {}
     virtual void updateKillSwitchChord(std::string /*chord*/) {}
     virtual void setEmergencyKillAlertCallback(EmergencyKillAlertCallback /*cb*/) {}
+    virtual void setIncomingApprovalCallback(IncomingApprovalCallback /*cb*/) {}
 
 protected:
     IHostEngine() = default;

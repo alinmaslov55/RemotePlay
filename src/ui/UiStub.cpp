@@ -10,6 +10,8 @@
 #include "remoteplay/ui/UnifiedAppShell.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -69,6 +71,30 @@ namespace {
     return out.empty() ? "None" : out;
 }
 
+struct PendingApprovalSync {
+    std::mutex mutex{};
+    std::condition_variable cv{};
+    std::optional<UiPendingApprovalEntry> pending{};
+    std::uint64_t resolvedId{0U};
+    bool resolved{false};
+    bool cancelled{false};
+    host::IncomingApprovalDecision decision{};
+    bool hasPendingToast{false};
+    std::string pendingToastTitle{};
+    std::string pendingToastBody{};
+};
+
+struct PendingGuestConnectResult {
+    bool success{false};
+    std::string bannerMessage{};
+    std::string connectedHostName{};
+    std::string hostAddress{};
+    std::uint16_t hostPort{0U};
+    std::optional<core::DeviceId> targetHostId{};
+    std::unique_ptr<guest::GuestSession> session{};
+    std::unique_ptr<GuestStreamViewport> viewport{};
+};
+
 struct LiveUiCoordinator {
     session::ApplicationController& controller;
     const core::CliOptions& options;
@@ -105,6 +131,12 @@ struct LiveUiCoordinator {
     std::optional<std::string> pendingRejectBanner{};
     std::mutex killAlertMutex{};
     std::optional<std::pair<std::string, bool>> pendingKillAlert{};
+    std::shared_ptr<PendingApprovalSync> approvalSync{std::make_shared<PendingApprovalSync>()};
+    std::jthread connectWorker{};
+    std::mutex connectMutex{};
+    std::unique_ptr<PendingGuestConnectResult> completedConnect{};
+    std::atomic<bool> connectInFlight{false};
+    std::atomic<bool> cancelConnectRequested{false};
     std::atomic<bool> disconnectViewportRequested{false};
     std::atomic<bool> pendingHostCursorVisibilityUpdate{false};
     std::atomic<bool> latestHostCursorVisible{true};
@@ -112,9 +144,11 @@ struct LiveUiCoordinator {
     std::atomic<std::uint32_t> latestGuestPermissionsMask{
         core::PermissionFlags::spectatorOnly().raw()};
 
-    // Live FPS calculation for Host / Guest telemetry
+    // Live FPS & bitrate calculation for Host / Guest telemetry
     std::int64_t lastStatsSampleUs{0};
     std::uint64_t lastHostEncodedFrames{0U};
+    std::uint64_t lastHostEncodedBytes{0U};
+    std::uint32_t hostBitrateKbps{0U};
     std::uint64_t lastGuestPresentedFrames{0U};
     std::uint64_t guestPresentedCount{0U};
     double liveFps{0.0};
@@ -130,11 +164,27 @@ struct LiveUiCoordinator {
     }
 
     ~LiveUiCoordinator() {
+        cancelPendingApprovals();
         stopGuestStream(false, {});
         stopLanBrowser();
         if (pairWorker.joinable()) {
             pairWorker.join();
         }
+    }
+
+    void cancelPendingApprovals() noexcept {
+        if (!approvalSync) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(approvalSync->mutex);
+            approvalSync->cancelled = true;
+            approvalSync->resolved = true;
+            approvalSync->decision.approved = false;
+            approvalSync->decision.rejectReason = "Host went offline";
+            approvalSync->pending.reset();
+        }
+        approvalSync->cv.notify_all();
     }
 
     void startLanBrowser() {
@@ -195,6 +245,26 @@ struct LiveUiCoordinator {
     }
 
     void stopGuestStream(bool showBanner, std::string_view reason) noexcept {
+        cancelConnectRequested.store(true, std::memory_order_release);
+        if (connectWorker.joinable()) {
+            connectWorker.request_stop();
+            connectWorker.join();
+        }
+        {
+            std::lock_guard<std::mutex> lock(connectMutex);
+            if (completedConnect) {
+                if (completedConnect->session) {
+                    completedConnect->session->stop();
+                }
+                if (completedConnect->viewport) {
+                    completedConnect->viewport->shutdown();
+                }
+                completedConnect.reset();
+            }
+        }
+        connectInFlight.store(false, std::memory_order_release);
+        cancelConnectRequested.store(false, std::memory_order_release);
+
         disconnectViewportRequested.store(false, std::memory_order_release);
         shell.setActiveStreamingMode(false);
         shell.setExternalEventCallback(nullptr);
@@ -312,6 +382,11 @@ struct LiveUiCoordinator {
     }
 
     void startGuestStream(const UiCommand& cmd) {
+        if (connectInFlight.load(std::memory_order_acquire)) {
+            banner = "Connection already in progress (awaiting Host approval)...";
+            bannerError = false;
+            return;
+        }
         stopGuestStream(false, {});
 
         std::string hostAddr = cmd.hostAddress;
@@ -429,7 +504,11 @@ struct LiveUiCoordinator {
             return;
         }
 
-        auto sess = std::make_unique<guest::GuestSession>();
+        banner = "Connecting to " + displayHostName + " (awaiting Host approval if prompted)...";
+        bannerError = false;
+        connectInFlight.store(true, std::memory_order_release);
+        cancelConnectRequested.store(false, std::memory_order_release);
+
         guest::GuestSessionConfig gsCfg{};
         gsCfg.guestDeviceId = context.localPublicIdentity.deviceId;
         gsCfg.guestDeviceName = controller.appConfig().deviceName;
@@ -438,82 +517,81 @@ struct LiveUiCoordinator {
         gsCfg.enableAudioPlayback = controller.appConfig().guest.enableAudioPlayback;
         gsCfg.audioExclusiveMode = controller.appConfig().guest.audioExclusiveMode;
 
-        guest::GuestSessionDependencies gsDeps{};
-        gsDeps.guestIdentity = context.localDeviceIdentity;
-        gsDeps.externalGpuDevice = vp->nativeGpuDevice();
-        gsDeps.externalRenderPull = true;
-        if (const auto disp = vp->activeDisplay(); disp.width > 0U && disp.height > 0U) {
-            gsDeps.displayOverride = disp;
-        }
+        auto vpRaw = vp.release();
+        auto localId = context.localDeviceIdentity;
+        connectWorker = std::jthread([this, gsCfg, hostAddr, hostPort, expectedTlsFp, targetHostId,
+                                      displayHostName, vpRaw, localId](std::stop_token) {
+            std::unique_ptr<GuestStreamViewport> ownedVp(vpRaw);
+            auto sess = std::make_unique<guest::GuestSession>();
 
-        sess->setConfigCommittedCallback([this](const protocol::NegotiatedConfigCommit& commit) {
-            {
-                std::lock_guard<std::mutex> lock(sessionCbMutex);
-                pendingCodecSummary = formatCommitCodecSummary(commit);
+            guest::GuestSessionDependencies gsDeps{};
+            gsDeps.guestIdentity = localId;
+            gsDeps.externalGpuDevice = ownedVp->nativeGpuDevice();
+            gsDeps.externalRenderPull = true;
+            if (const auto disp = ownedVp->activeDisplay(); disp.width > 0U && disp.height > 0U) {
+                gsDeps.displayOverride = disp;
             }
-            snapshotDirty.store(true, std::memory_order_release);
-        });
-        sess->setNegotiationRejectedCallback([this](std::string_view reason) {
-            {
-                std::lock_guard<std::mutex> lock(sessionCbMutex);
-                pendingRejectBanner = "Negotiation rejected: " + std::string(reason);
-            }
-            disconnectViewportRequested.store(true, std::memory_order_release);
-            snapshotDirty.store(true, std::memory_order_release);
-        });
-        latestHostCursorVisible.store(true, std::memory_order_release);
-        pendingHostCursorVisibilityUpdate.store(false, std::memory_order_release);
-        latestGuestPermissionsMask.store(core::PermissionFlags::spectatorOnly().raw(),
-                                         std::memory_order_release);
-        pendingGuestPermissionUpdate.store(false, std::memory_order_release);
-        sess->setCursorVisibilityCallback([this](bool visible) {
-            latestHostCursorVisible.store(visible, std::memory_order_release);
-            pendingHostCursorVisibilityUpdate.store(true, std::memory_order_release);
-        });
-        sess->setPermissionUpdatedCallback([this](core::PermissionFlags flags) {
-            latestGuestPermissionsMask.store(flags.raw(), std::memory_order_release);
-            pendingGuestPermissionUpdate.store(true, std::memory_order_release);
-        });
 
-        auto connSt = sess->connectDirect(gsCfg, hostAddr, hostPort, expectedTlsFp,
-                                          std::move(gsDeps), targetHostId);
-        if (!connSt.has_value()) {
-            sess->stop();
-            vp->shutdown();
-            RP_LOG_ERROR(core::LogCategory::Session, "Guest connect failed: {}",
-                         connSt.error().message);
-            banner = "Connection failed: " + connSt.error().message;
-            bannerError = true;
-            return;
-        }
-
-        if (targetHostId.has_value() && context.savedHostStore) {
-            context.savedHostStore->updateLastEndpoint(*targetHostId, hostAddr, hostPort);
-        }
-
-        connectedHostName = displayHostName;
-        guestPresentedCount = 0U;
-        lastGuestPresentedFrames = 0U;
-        viewport = std::move(vp);
-        guestSession = std::move(sess);
-
-        viewport->setInputSink(
-            [this](protocol::DataChannelKind ch, std::span<const std::byte> raw) {
-                if (guestSession) {
-                    (void)guestSession->sendRawInputBytes(ch, raw);
+            sess->setConfigCommittedCallback(
+                [this](const protocol::NegotiatedConfigCommit& commit) {
+                    {
+                        std::lock_guard<std::mutex> lock(sessionCbMutex);
+                        pendingCodecSummary = formatCommitCodecSummary(commit);
+                    }
+                    snapshotDirty.store(true, std::memory_order_release);
+                });
+            sess->setNegotiationRejectedCallback([this](std::string_view reason) {
+                {
+                    std::lock_guard<std::mutex> lock(sessionCbMutex);
+                    pendingRejectBanner = "Negotiation rejected: " + std::string(reason);
                 }
+                disconnectViewportRequested.store(true, std::memory_order_release);
+                snapshotDirty.store(true, std::memory_order_release);
+            });
+            latestHostCursorVisible.store(true, std::memory_order_release);
+            pendingHostCursorVisibilityUpdate.store(false, std::memory_order_release);
+            latestGuestPermissionsMask.store(core::PermissionFlags::spectatorOnly().raw(),
+                                             std::memory_order_release);
+            pendingGuestPermissionUpdate.store(false, std::memory_order_release);
+            sess->setCursorVisibilityCallback([this](bool visible) {
+                latestHostCursorVisible.store(visible, std::memory_order_release);
+                pendingHostCursorVisibilityUpdate.store(true, std::memory_order_release);
+            });
+            sess->setPermissionUpdatedCallback([this](core::PermissionFlags flags) {
+                latestGuestPermissionsMask.store(flags.raw(), std::memory_order_release);
+                pendingGuestPermissionUpdate.store(true, std::memory_order_release);
             });
 
-        shell.setExternalEventCallback([this](const void* sdlEv) {
-            if (viewport && viewport->isInitialized()) {
-                (void)viewport->handleSdlEvent(sdlEv);
+            auto res = std::make_unique<PendingGuestConnectResult>();
+            res->connectedHostName = displayHostName;
+            res->hostAddress = hostAddr;
+            res->hostPort = hostPort;
+            res->targetHostId = targetHostId;
+
+            auto connSt = sess->connectDirect(gsCfg, hostAddr, hostPort, expectedTlsFp,
+                                              std::move(gsDeps), targetHostId);
+            if (!connSt.has_value() || cancelConnectRequested.load(std::memory_order_acquire)) {
+                sess->stop();
+                ownedVp->shutdown();
+                res->success = false;
+                res->bannerMessage = !connSt.has_value()
+                                         ? ("Connection failed: " + connSt.error().message)
+                                         : "Connection cancelled.";
+            } else {
+                res->success = true;
+                res->bannerMessage = "Connected to " + displayHostName + " (" + hostAddr + ":" +
+                                     std::to_string(hostPort) + ")";
+                res->session = std::move(sess);
+                res->viewport = std::move(ownedVp);
             }
+
+            {
+                std::lock_guard<std::mutex> lock(connectMutex);
+                completedConnect = std::move(res);
+            }
+            connectInFlight.store(false, std::memory_order_release);
+            snapshotDirty.store(true, std::memory_order_release);
         });
-        shell.setActiveStreamingMode(true);
-        banner = "Connected to " + connectedHostName + " (" + hostAddr + ":" +
-                 std::to_string(hostPort) + ")";
-        bannerError = false;
-        snapshotDirty.store(true, std::memory_order_release);
     }
 
     [[nodiscard]] UiStateSnapshot buildSnapshot() {
@@ -534,20 +612,36 @@ struct LiveUiCoordinator {
         }
 
         if (snap.mode == session::AppMode::Host) {
+            snap.hostOnline = controller.isHostOnline();
+            snap.hostAllowUnattendedTrusted = snap.config.host.allowUnattendedTrusted;
             const auto hostSnap = controller.hostRuntimeSnapshot();
             snap.sessionState = hostSnap.sessionState;
             snap.hostSignalingPort = hostSnap.signalingPort;
             snap.activeGuestName = hostSnap.activeGuestName;
+            snap.hostActiveGuestVisualFingerprint = hostSnap.activeGuestVisualFingerprint;
+            snap.hostActiveGuestTrusted = hostSnap.activeGuestTrusted;
+            snap.hostActiveGuestSlot = hostSnap.activeGuestSlot;
             if (hostSnap.activeGuestDeviceId.has_value()) {
                 snap.activeGuestDeviceId = *hostSnap.activeGuestDeviceId;
             }
             snap.hostActivePermissionsMask = hostSnap.activePermissionsMask;
+            snap.hostSessionStartedAtUs = hostSnap.sessionStartedAtUs;
+            snap.hostTransportRoute = hostSnap.transportRoute;
+            snap.hostRttMs = hostSnap.rttMs;
+            snap.bitrateKbps = hostBitrateKbps;
+            snap.hostFramesEncoded = hostSnap.framesEncoded;
+            snap.hostAudioFramesSent = hostSnap.audioFramesSent;
+            snap.hostInputPacketsDropped = hostSnap.inputPacketsDroppedByPermission;
             snap.activeCodecSummary = hostSnap.activeCodecSummary;
             snap.fidelityExplanation = hostSnap.lastExplanation;
             snap.droppedFrames = hostSnap.droppedFrames;
             snap.fps = liveFps;
             snap.killSwitchArmed = hostSnap.running;
             snap.emergencyInputKilled = hostSnap.emergencyInputKilled;
+            if (approvalSync) {
+                std::lock_guard<std::mutex> lock(approvalSync->mutex);
+                snap.pendingApproval = approvalSync->pending;
+            }
         } else if (snap.mode == session::AppMode::Guest) {
             if (guestSession) {
                 const auto gsStats = guestSession->stats();
@@ -570,6 +664,7 @@ struct LiveUiCoordinator {
                 snap.activePairingCode = active->code;
                 snap.pairingCreatedAtUs = active->createdAtUs;
                 snap.pairingExpiresAtUs = active->expiresAtUs;
+                snap.pairingRemainingAttempts = active->remainingAttempts;
             }
         }
 
@@ -629,6 +724,10 @@ struct LiveUiCoordinator {
         switch (cmd.kind) {
         case UiCommandKind::SwitchToHost: {
             stopGuestStream(false, {});
+            if (approvalSync) {
+                std::lock_guard<std::mutex> lock(approvalSync->mutex);
+                approvalSync->cancelled = false;
+            }
             if (auto st = controller.switchMode(session::AppMode::Host); !st.has_value()) {
                 banner = st.error().message;
                 bannerError = true;
@@ -637,10 +736,53 @@ struct LiveUiCoordinator {
                 if (!hostSnap.activePairingCode.empty()) {
                     controller.registerLocalAdvertisedPairingCode(hostSnap.activePairingCode);
                 }
+                banner.clear();
+                bannerError = false;
             }
             break;
         }
+        case UiCommandKind::SetHostOnline: {
+            if (!cmd.flag) {
+                cancelPendingApprovals();
+                if (context.pairingCodeManager) {
+                    context.pairingCodeManager->invalidateActiveCode();
+                }
+                (void)controller.setHostOnline(false);
+                hostBitrateKbps = 0U;
+                liveFps = 0.0;
+                banner = "Host is now OFFLINE (0 active sockets or GPU handles).";
+                bannerError = false;
+            } else {
+                if (approvalSync) {
+                    std::lock_guard<std::mutex> lock(approvalSync->mutex);
+                    approvalSync->cancelled = false;
+                }
+                if (auto st = controller.setHostOnline(true); !st.has_value()) {
+                    banner = st.error().message;
+                    bannerError = true;
+                } else {
+                    const auto hostSnap = controller.hostRuntimeSnapshot();
+                    if (!hostSnap.activePairingCode.empty()) {
+                        controller.registerLocalAdvertisedPairingCode(hostSnap.activePairingCode);
+                    }
+                    banner = "Host is now ONLINE and ready for Guests.";
+                    bannerError = false;
+                }
+            }
+            break;
+        }
+        case UiCommandKind::SetAllowUnattendedTrusted: {
+            controller.setAllowUnattendedTrusted(cmd.flag);
+            if (!context.configPath.empty()) {
+                (void)core::saveConfigAtomic(context.configPath, controller.appConfig());
+            }
+            banner = cmd.flag ? "Unattended trusted Guest auto-approval enabled."
+                              : "Incoming connection approval prompt enabled.";
+            bannerError = false;
+            break;
+        }
         case UiCommandKind::SwitchToGuest: {
+            cancelPendingApprovals();
             if (auto st = controller.switchMode(session::AppMode::Guest); !st.has_value()) {
                 banner = st.error().message;
                 bannerError = true;
@@ -648,8 +790,43 @@ struct LiveUiCoordinator {
             break;
         }
         case UiCommandKind::SwitchToIdle: {
+            cancelPendingApprovals();
             stopGuestStream(false, {});
             (void)controller.switchMode(session::AppMode::Idle);
+            break;
+        }
+        case UiCommandKind::DisconnectActiveGuest: {
+            controller.disconnectActiveHostGuest("Terminated by Host from Control Center");
+            hostBitrateKbps = 0U;
+            liveFps = 0.0;
+            banner = "Active Guest disconnected; Host remains Online.";
+            bannerError = false;
+            break;
+        }
+        case UiCommandKind::ResolveConnectionApproval: {
+            if (approvalSync) {
+                {
+                    std::lock_guard<std::mutex> lock(approvalSync->mutex);
+                    approvalSync->resolvedId = cmd.requestId;
+                    approvalSync->resolved = true;
+                    approvalSync->decision.approved = cmd.flag;
+                    approvalSync->decision.allowUnattendedFuture = cmd.secondaryFlag;
+                    approvalSync->decision.initialPermissions =
+                        core::PermissionFlags(cmd.permissionMask);
+                    approvalSync->decision.rejectReason = "Connection declined by Host";
+                    approvalSync->pending.reset();
+                }
+                approvalSync->cv.notify_all();
+                if (cmd.flag && cmd.secondaryFlag) {
+                    controller.setAllowUnattendedTrusted(true);
+                    if (!context.configPath.empty()) {
+                        (void)core::saveConfigAtomic(context.configPath, controller.appConfig());
+                    }
+                }
+                banner = cmd.flag ? "Approved incoming Guest connection."
+                                  : "Rejected incoming Guest connection.";
+                bannerError = !cmd.flag;
+            }
             break;
         }
         case UiCommandKind::DisconnectSession: {
@@ -673,6 +850,7 @@ struct LiveUiCoordinator {
             break;
         }
         case UiCommandKind::TerminateAllSessions: {
+            cancelPendingApprovals();
             stopGuestStream(false, {});
             if (context.pairingCodeManager) {
                 context.pairingCodeManager->invalidateActiveCode();
@@ -837,6 +1015,65 @@ struct LiveUiCoordinator {
                 }
                 snapshotDirty.store(true, std::memory_order_release);
             }
+
+            if (approvalSync) {
+                std::string tTitle;
+                std::string tBody;
+                {
+                    std::lock_guard<std::mutex> lock(approvalSync->mutex);
+                    if (approvalSync->hasPendingToast) {
+                        tTitle = std::move(approvalSync->pendingToastTitle);
+                        tBody = std::move(approvalSync->pendingToastBody);
+                        approvalSync->hasPendingToast = false;
+                    }
+                }
+                if (!tTitle.empty()) {
+                    shell.showTrayNotification(tTitle, tBody, false);
+#ifdef _WIN32
+                    (void)MessageBeep(MB_ICONASTERISK);
+#endif
+                }
+            }
+
+            std::unique_ptr<PendingGuestConnectResult> doneConn;
+            {
+                std::lock_guard<std::mutex> lock(connectMutex);
+                if (completedConnect) {
+                    doneConn = std::move(completedConnect);
+                }
+            }
+            if (doneConn) {
+                if (!doneConn->success) {
+                    RP_LOG_ERROR(core::LogCategory::Session, "{}", doneConn->bannerMessage);
+                    banner = std::move(doneConn->bannerMessage);
+                    bannerError = true;
+                } else {
+                    if (doneConn->targetHostId.has_value() && context.savedHostStore) {
+                        context.savedHostStore->updateLastEndpoint(
+                            *doneConn->targetHostId, doneConn->hostAddress, doneConn->hostPort);
+                    }
+                    connectedHostName = std::move(doneConn->connectedHostName);
+                    guestPresentedCount = 0U;
+                    lastGuestPresentedFrames = 0U;
+                    viewport = std::move(doneConn->viewport);
+                    guestSession = std::move(doneConn->session);
+                    viewport->setInputSink(
+                        [this](protocol::DataChannelKind ch, std::span<const std::byte> raw) {
+                            if (guestSession) {
+                                (void)guestSession->sendRawInputBytes(ch, raw);
+                            }
+                        });
+                    shell.setExternalEventCallback([this](const void* sdlEv) {
+                        if (viewport && viewport->isInitialized()) {
+                            (void)viewport->handleSdlEvent(sdlEv);
+                        }
+                    });
+                    shell.setActiveStreamingMode(true);
+                    banner = std::move(doneConn->bannerMessage);
+                    bannerError = false;
+                }
+                snapshotDirty.store(true, std::memory_order_release);
+            }
         }
 
         // 2. Drive active GuestStreamViewport presentation & 1 ms input flush on the main UI thread
@@ -902,6 +1139,13 @@ struct LiveUiCoordinator {
                                                 : 0U;
                 lastHostEncodedFrames = hostSnap.framesEncoded;
                 liveFps = static_cast<double>(delta) / sec;
+                const std::uint64_t bytesDelta =
+                    (hostSnap.encodedBytesTotal >= lastHostEncodedBytes)
+                        ? (hostSnap.encodedBytesTotal - lastHostEncodedBytes)
+                        : 0U;
+                lastHostEncodedBytes = hostSnap.encodedBytesTotal;
+                hostBitrateKbps = static_cast<std::uint32_t>(
+                    (static_cast<double>(bytesDelta) * 8.0) / (sec * 1000.0));
                 snapshotDirty.store(true, std::memory_order_release);
             } else if (guestSession && viewport) {
                 const std::uint64_t delta = (guestPresentedCount >= lastGuestPresentedFrames)
@@ -958,11 +1202,57 @@ int runUnifiedApp(session::ApplicationController& controller, const core::CliOpt
         coordinator.pendingKillAlert = std::make_pair(std::string(chord), killed);
         coordinator.snapshotDirty.store(true, std::memory_order_release);
     });
-    controller.setEmergencyKillAlertCallback(
-        [&coordinator](std::string_view chord, bool killed) {
-            std::lock_guard<std::mutex> lock(coordinator.killAlertMutex);
-            coordinator.pendingKillAlert = std::make_pair(std::string(chord), killed);
+    controller.setIncomingApprovalCallback(
+        [&coordinator, sync = coordinator.approvalSync](
+            const host::IncomingConnectionRequest& req) -> host::IncomingApprovalDecision {
+            host::IncomingApprovalDecision rej{};
+            rej.approved = false;
+            rej.rejectReason = "Host approval timed out";
+            if (!sync) {
+                return rej;
+            }
+            UiPendingApprovalEntry uiEntry{};
+            uiEntry.requestId = req.requestId;
+            uiEntry.guestDeviceId = req.guestDeviceId;
+            uiEntry.guestName = req.guestName;
+            uiEntry.visualFingerprint = req.visualFingerprint;
+            uiEntry.isTrustedDevice = req.isTrustedDevice;
+            uiEntry.requestedAtUs = req.requestedAtUs;
+            uiEntry.expiresAtUs = req.expiresAtUs;
+            {
+                std::lock_guard<std::mutex> lock(sync->mutex);
+                if (sync->cancelled) {
+                    rej.rejectReason = "Host is offline";
+                    return rej;
+                }
+                sync->pending = std::move(uiEntry);
+                sync->resolved = false;
+                sync->resolvedId = 0U;
+                sync->hasPendingToast = true;
+                sync->pendingToastTitle = "Incoming RemotePlay Request";
+                sync->pendingToastBody = req.guestName + " requests to connect to this Host.";
+            }
             coordinator.snapshotDirty.store(true, std::memory_order_release);
+
+            const auto timeoutMs =
+                (req.expiresAtUs > req.requestedAtUs)
+                    ? static_cast<std::int64_t>((req.expiresAtUs - req.requestedAtUs) / 1000LL)
+                    : 30000LL;
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+
+            std::unique_lock<std::mutex> lock(sync->mutex);
+            const bool completed = sync->cv.wait_until(lock, deadline, [&]() {
+                return sync->cancelled || (sync->resolved && sync->resolvedId == req.requestId);
+            });
+            sync->pending.reset();
+            coordinator.snapshotDirty.store(true, std::memory_order_release);
+            if (!completed || sync->cancelled) {
+                rej.rejectReason =
+                    sync->cancelled ? "Host went offline" : "Approval prompt timed out";
+                return rej;
+            }
+            return sync->decision;
         });
     controller.setModeChangedCallback([&coordinator](session::AppMode, session::AppMode newMode) {
         coordinator.syncDiscoveryForMode(newMode);
@@ -980,6 +1270,7 @@ int runUnifiedApp(session::ApplicationController& controller, const core::CliOpt
     shell.runLoop([&coordinator](const UiCommand& cmd) { coordinator.handleCommand(cmd); },
                   [&coordinator]() { coordinator.tick(); });
 
+    coordinator.cancelPendingApprovals();
     coordinator.stopGuestStream(false, {});
     coordinator.stopLanBrowser();
     shell.shutdown();
