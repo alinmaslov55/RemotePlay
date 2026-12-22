@@ -40,6 +40,9 @@ core::Status LiveHostEngine::start(const HostStartOptions& options) {
     sessCfg.enableHeartbeatMonitor = true;
     sessCfg.enableAudioCapture = options.config.host.enableAudioCapture;
     sessCfg.audioTargetProcessId = options.config.host.audioTargetProcessId;
+    sessCfg.enableInputInjection = true;
+    sessCfg.initialPermissions = options.config.host.defaultPermissions;
+    sessCfg.gameFocusGuard = options.config.host.gameFocusGuard;
 
     HostSessionDependencies deps{};
     deps.hostIdentity = config_.hostIdentity;

@@ -214,7 +214,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `NET-006` | Internet NAT Traversal (STUN / coturn TURN Relay & Fast Reconnect) | Shared | Phase 5 | P0 | `NET-001`, `NET-005` | `Not Started` |
 | `INP-001` | Compact Binary Input Wire Protocol & Periodic State Synchronization | Shared | Phase 2 | P0 | `FND-002` | `Done` |
 | `INP-002` | Guest High-Polling Raw Input Capture (Scancodes & Relative/Abs Mouse) | Guest | Phase 2 | P0 | `INP-001`, `FND-004` | `Done` |
-| `INP-003` | Host Keyboard & Mouse Injector (`SendInput` + UIPI Elevation Helper) | Host | Phase 2 | P0 | `INP-001`, `SEC-004` | `Not Started` |
+| `INP-003` | Host Keyboard & Mouse Injector (`SendInput` + UIPI Elevation Helper) | Host | Phase 2 | P0 | `INP-001`, `SEC-004` | `Done` |
 | `INP-004` | Guest Gamepad Capture (XInput/HID) & Haptic Rumble Playback | Guest | Phase 4 | P0 | `INP-001`, `FND-004` | `Not Started` |
 | `INP-005` | Host Virtual Gamepad Abstraction & Modern Windows VHF/UMDF2 HID Driver | Host | Phase 4 | P0 | `INP-001`, `SEC-004` | `Not Started` |
 | `INP-006` | Simultaneous Local + Remote Input Arbitrator & Stuck-Input Failsafe | Host | Phase 4 | P0 | `INP-003`, `INP-005`, `SEC-005` | `Not Started` |
@@ -754,7 +754,7 @@ flowchart TD
   - Local escape hotkey always works reliably to release input capture.
 
 #### `INP-003` — Host Platform-Abstracted Keyboard & Mouse Injector (Windows `SendInput` + UIPI Elevation Helper)
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Host` | **Phase:** `Phase 2` | **Priority:** `P0`
 - **Dependencies:** `INP-001`, `SEC-004`
 - **What Needs to Be Done:**

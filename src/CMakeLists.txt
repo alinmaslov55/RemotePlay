@@ -115,6 +115,11 @@ rp_add_module(
         RemotePlay::Security
     PRIVATE_LIBS
         SDL3::SDL3
+    WIN32_LIBS
+        user32
+        advapi32
+        wtsapi32
+        wintrust
 )
 
 # 7. rp_host (isolated Host engine)

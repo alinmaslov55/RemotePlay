@@ -36,6 +36,9 @@ find_package(imgui CONFIG REQUIRED)
 
 add_subdirectory(src)
 add_subdirectory(apps/remoteplay)
+if(WIN32)
+    add_subdirectory(apps/remoteplay_service)
+endif()
 add_subdirectory(server/signaling)
 
 if(RP_BUILD_TESTS)

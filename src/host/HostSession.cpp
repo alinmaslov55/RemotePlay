@@ -5,6 +5,8 @@
 #include "remoteplay/core/StoppableWorker.hpp"
 #include "remoteplay/core/TripleBufferMailbox.hpp"
 #include "remoteplay/core/WaitableSignal.hpp"
+#include "remoteplay/input/GuardedInputInjector.hpp"
+#include "remoteplay/input/InputInjectorFactory.hpp"
 #include "remoteplay/input/InputStateSync.hpp"
 #include "remoteplay/media/AudioCaptureFactory.hpp"
 #include "remoteplay/media/AudioCodecFactory.hpp"
@@ -1147,6 +1149,25 @@ core::Status HostSession::start(const HostSessionConfig& config, HostSessionDepe
         impl_->deps.audioCapture = media::createPlatformAudioCapture();
     }
 
+    if (!impl_->deps.permissionManager) {
+        impl_->deps.permissionManager =
+            std::make_shared<security::PermissionManager>(impl_->config.initialPermissions);
+    }
+    if (!impl_->deps.inputInjector && impl_->config.enableInputInjection) {
+        input::InputInjectorConfig injCfg{};
+        injCfg.monitorIndex = impl_->config.monitorIndex;
+        injCfg.tryElevationServicePipe = true;
+        impl_->deps.inputInjector = input::createPlatformInputInjector(injCfg);
+    }
+    if (impl_->deps.inputInjector) {
+        input::ForegroundGuardConfig fgCfg{};
+        fgCfg.enabled = impl_->config.gameFocusGuard;
+        fgCfg.targetProcessId = impl_->config.targetGameProcessId;
+        auto guard = std::make_shared<input::ForegroundWindowGuard>(fgCfg);
+        impl_->deps.inputInjector = std::make_unique<input::GuardedInputInjector>(
+            std::move(impl_->deps.inputInjector), impl_->deps.permissionManager, std::move(guard));
+    }
+
     // Start serialized event coordinator thread
     impl_->eventThread =
         std::jthread([this](std::stop_token st) { impl_->eventLoop(std::move(st)); });
@@ -1298,6 +1319,10 @@ HostSessionStats HostSession::stats() const {
         }
     }
     return s;
+}
+
+std::shared_ptr<security::PermissionManager> HostSession::permissionManager() const noexcept {
+    return impl_ ? impl_->deps.permissionManager : nullptr;
 }
 
 std::size_t HostSession::activeThreadCount() const noexcept {

@@ -3,6 +3,7 @@
 #include "remoteplay/core/Error.hpp"
 #include "remoteplay/core/Ids.hpp"
 #include "remoteplay/core/MediaTypes.hpp"
+#include "remoteplay/core/Permissions.hpp"
 #include "remoteplay/input/IInputInjector.hpp"
 #include "remoteplay/media/GpuContext.hpp"
 #include "remoteplay/media/IAudioCapture.hpp"
@@ -15,6 +16,7 @@
 #include "remoteplay/protocol/SessionControlProtocol.hpp"
 #include "remoteplay/security/DeviceIdentity.hpp"
 #include "remoteplay/security/PairingCode.hpp"
+#include "remoteplay/security/PermissionManager.hpp"
 #include "remoteplay/security/TrustedDeviceStore.hpp"
 
 #include <cstddef>
@@ -40,10 +42,11 @@ struct HostSessionDependencies {
     std::optional<media::DisplayOutputInfo> displayOverride{};
     std::optional<media::EncoderCapabilities> encoderCapabilitiesOverride{};
     protocol::AudioCapabilityWire audioCapabilities{};
-    /// Optional persistent identity, pairing manager, and trusted device store.
+    /// Optional persistent identity, pairing manager, permission gate, and trusted device store.
     std::shared_ptr<security::DeviceIdentity> hostIdentity{};
     std::shared_ptr<security::PairingCodeManager> pairingCodeManager{};
     std::shared_ptr<security::TrustedDeviceStore> trustedDeviceStore{};
+    std::shared_ptr<security::PermissionManager> permissionManager{};
 };
 
 /// Configuration for a single Host streaming session lifecycle.
@@ -67,6 +70,10 @@ struct HostSessionConfig {
     std::uint32_t heartbeatDeadTimeoutMs{1500U};
     bool enableAudioCapture{true};
     std::uint32_t audioTargetProcessId{0U};
+    bool enableInputInjection{true};
+    core::PermissionFlags initialPermissions{core::PermissionFlags::coOpGaming()};
+    bool gameFocusGuard{false};
+    std::uint32_t targetGameProcessId{0U};
 };
 
 struct HostSessionStats {
@@ -128,6 +135,7 @@ public:
     [[nodiscard]] std::string tlsFingerprintSha256() const;
     [[nodiscard]] std::optional<media::NegotiatedPipelineConfig> negotiatedConfig() const;
     [[nodiscard]] HostSessionStats stats() const;
+    [[nodiscard]] std::shared_ptr<security::PermissionManager> permissionManager() const noexcept;
     [[nodiscard]] std::size_t activeThreadCount() const noexcept;
     [[nodiscard]] std::size_t activeResourceCount() const noexcept;
 
