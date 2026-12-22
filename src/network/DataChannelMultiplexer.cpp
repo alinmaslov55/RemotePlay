@@ -162,6 +162,7 @@ struct DataChannelMultiplexer::Impl {
     TelemetryCallback onTelemetryCb{};
     DisconnectCallback onDisconnectCb{};
     PermissionCallback onPermissionCb{};
+    CursorVisibilityCallback onCursorVisibilityCb{};
     DeadPeerCallback onDeadPeerCb{};
 
     std::jthread monitorThread{};
@@ -440,6 +441,19 @@ struct DataChannelMultiplexer::Impl {
                         }
                         if (cb) {
                             cb(perm);
+                        }
+                        return;
+                    }
+                } else if (msgType == protocol::ControlMessageType::CursorVisibility) {
+                    protocol::CursorVisibilityMessage cur{};
+                    if (protocol::parseCursorVisibility(payload, cur)) {
+                        CursorVisibilityCallback cb;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            cb = onCursorVisibilityCb;
+                        }
+                        if (cb) {
+                            cb(cur);
                         }
                         return;
                     }
@@ -829,6 +843,19 @@ core::Status DataChannelMultiplexer::sendPermissionUpdate(std::uint32_t permissi
     return send(protocol::DataChannelKind::Control, buf);
 }
 
+core::Status DataChannelMultiplexer::sendCursorVisibility(bool visible, std::uint32_t sequence) {
+    std::array<std::byte, protocol::kCursorVisibilityBytes> buf{};
+    const protocol::CursorVisibilityMessage msg{
+        .visible = visible,
+        .sequence = sequence,
+    };
+    if (!protocol::serializeCursorVisibility(buf, msg)) {
+        return core::makeError(core::ErrorCode::InternalError,
+                               "Failed to serialize CursorVisibilityMessage");
+    }
+    return send(protocol::DataChannelKind::Control, buf);
+}
+
 core::Status DataChannelMultiplexer::sendTelemetry(const protocol::TelemetryReportMessage& report) {
     std::array<std::byte, protocol::kTelemetryReportBytes> buf{};
     if (!protocol::serializeTelemetryReport(buf, report)) {
@@ -876,6 +903,11 @@ void DataChannelMultiplexer::onDisconnectReceived(DisconnectCallback callback) {
 void DataChannelMultiplexer::onPermissionUpdateReceived(PermissionCallback callback) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->onPermissionCb = std::move(callback);
+}
+
+void DataChannelMultiplexer::onCursorVisibilityReceived(CursorVisibilityCallback callback) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->onCursorVisibilityCb = std::move(callback);
 }
 
 void DataChannelMultiplexer::onDeadPeer(DeadPeerCallback callback) {

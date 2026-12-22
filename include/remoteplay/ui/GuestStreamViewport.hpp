@@ -2,13 +2,16 @@
 
 #include "remoteplay/core/Error.hpp"
 #include "remoteplay/core/FrameTypes.hpp"
+#include "remoteplay/input/GuestInputPipeline.hpp"
 #include "remoteplay/media/GpuContext.hpp"
 #include "remoteplay/media/IVideoRenderer.hpp"
+#include "remoteplay/protocol/DataChannelProtocol.hpp"
 
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -65,6 +68,9 @@ struct GuestViewportConfig {
     std::uint32_t height{720U};
     ViewportDisplayMode displayMode{ViewportDisplayMode::Windowed};
     bool autoLockCursorOnFocus{true};
+    bool autoMouseModeSwitch{true};
+    bool grabSystemShortcuts{true};
+    input::MouseTrackingMode mouseMode{input::MouseTrackingMode::Auto};
     bool showHudInitially{true};
     bool allowTearingVrr{true};
     bool requireNative1to1{true};
@@ -102,6 +108,7 @@ enum class ViewportAction : std::uint8_t {
 class GuestStreamViewport final {
 public:
     using ActionCallback = std::function<void(ViewportAction)>;
+    using InputSendCallback = input::GuestInputPipeline::SendCallback;
 
     GuestStreamViewport();
     ~GuestStreamViewport();
@@ -112,6 +119,13 @@ public:
     GuestStreamViewport& operator=(GuestStreamViewport&&) = delete;
 
     void setActionCallback(ActionCallback callback);
+    void setInputSink(InputSendCallback callback);
+
+    /// Updates automatic Relative/Absolute capture mode driven by Host cursor visibility.
+    void setHostCursorVisible(bool visible) noexcept;
+
+    /// Flushes coalesced 1 ms relative mouse motion and periodic InputStateSync packets.
+    void tickInputCapture() noexcept;
 
     [[nodiscard]] core::Status
     initialize(const GuestViewportConfig& config,
@@ -166,6 +180,7 @@ public:
     [[nodiscard]] bool isHudVisible() const noexcept;
     [[nodiscard]] bool isBlanked() const noexcept;
     [[nodiscard]] bool isZeroCopyFlipModel() const noexcept;
+    [[nodiscard]] input::GuestInputPipelineStats inputStats() const noexcept;
     [[nodiscard]] media::RendererStats rendererStats() const noexcept;
     [[nodiscard]] core::NativeGpuDeviceHandle nativeGpuDevice() const noexcept;
     [[nodiscard]] media::DisplayOutputInfo activeDisplay() const noexcept;

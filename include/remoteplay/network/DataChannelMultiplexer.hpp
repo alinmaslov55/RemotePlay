@@ -109,6 +109,7 @@ public:
     using TelemetryCallback = std::function<void(const protocol::TelemetryReportMessage&)>;
     using DisconnectCallback = std::function<void(const protocol::DisconnectMessage&)>;
     using PermissionCallback = std::function<void(const protocol::PermissionUpdateMessage&)>;
+    using CursorVisibilityCallback = std::function<void(const protocol::CursorVisibilityMessage&)>;
     using DeadPeerCallback = std::function<void(DeadPeerReason)>;
 
     struct Impl;
@@ -150,6 +151,7 @@ public:
     [[nodiscard]] core::Status sendDisconnectImmediate(std::uint16_t reasonCode = 0U);
     [[nodiscard]] core::Status sendPermissionUpdate(std::uint32_t permissionMask,
                                                     std::uint32_t epoch);
+    [[nodiscard]] core::Status sendCursorVisibility(bool visible, std::uint32_t sequence);
     [[nodiscard]] core::Status sendTelemetry(const protocol::TelemetryReportMessage& report);
 
     // Callbacks (safe to register before attach or at runtime)
@@ -161,6 +163,7 @@ public:
     void onTelemetry(TelemetryCallback callback);
     void onDisconnectReceived(DisconnectCallback callback);
     void onPermissionUpdateReceived(PermissionCallback callback);
+    void onCursorVisibilityReceived(CursorVisibilityCallback callback);
     /// Guaranteed exactly-once callback firing within <= 2.0 s on dead peer / disconnect so Host
     /// immediately calls IInputInjector::releaseAllRemoteInputs() and resets virtual gamepads.
     void onDeadPeer(DeadPeerCallback callback);

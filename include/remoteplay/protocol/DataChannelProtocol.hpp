@@ -113,6 +113,7 @@ enum class ControlMessageType : std::uint8_t {
     PermissionUpdate = 4,
     SessionCommand = 5,
     InputResetRequest = 6,
+    CursorVisibility = 7,
 };
 
 struct HeartbeatPingMessage {
@@ -136,6 +137,11 @@ struct PermissionUpdateMessage {
     std::uint32_t epoch{0};
 };
 
+struct CursorVisibilityMessage {
+    bool visible{true};
+    std::uint32_t sequence{0};
+};
+
 /// Fixed 48-byte binary telemetry report carried over `telemetry` (unordered, unreliable).
 struct TelemetryReportMessage {
     std::int64_t timestampUs{0};
@@ -155,6 +161,7 @@ inline constexpr std::size_t kHeartbeatPingBytes = kControlHeaderBytes + 12U;
 inline constexpr std::size_t kHeartbeatPongBytes = kControlHeaderBytes + 20U;
 inline constexpr std::size_t kDisconnectMessageBytes = kControlHeaderBytes + 10U;
 inline constexpr std::size_t kPermissionUpdateBytes = kControlHeaderBytes + 8U;
+inline constexpr std::size_t kCursorVisibilityBytes = kControlHeaderBytes + 8U;
 inline constexpr std::size_t kTelemetryReportBytes = 48U;
 
 [[nodiscard]] inline bool writeControlHeader(std::span<std::byte> out, ControlMessageType type,
@@ -184,7 +191,7 @@ inline constexpr std::size_t kTelemetryReportBytes = 48U;
     }
     const auto rawType = static_cast<std::uint8_t>(in[3]);
     if (rawType < static_cast<std::uint8_t>(ControlMessageType::HeartbeatPing) ||
-        rawType > static_cast<std::uint8_t>(ControlMessageType::InputResetRequest)) {
+        rawType > static_cast<std::uint8_t>(ControlMessageType::CursorVisibility)) {
         return false;
     }
     const std::uint16_t len = readLe16(in.data() + 6U);
@@ -295,6 +302,34 @@ inline constexpr std::size_t kTelemetryReportBytes = 48U;
     const std::byte* p = in.data() + kControlHeaderBytes;
     out.permissionMask = readLe32(p + 0U);
     out.epoch = readLe32(p + 4U);
+    return true;
+}
+
+[[nodiscard]] inline bool serializeCursorVisibility(std::span<std::byte> out,
+                                                    const CursorVisibilityMessage& msg) noexcept {
+    if (!writeControlHeader(out, ControlMessageType::CursorVisibility, 0U, 8U)) {
+        return false;
+    }
+    std::byte* p = out.data() + kControlHeaderBytes;
+    p[0] = msg.visible ? std::byte{1} : std::byte{0};
+    p[1] = std::byte{0};
+    p[2] = std::byte{0};
+    p[3] = std::byte{0};
+    writeLe32(p + 4U, msg.sequence);
+    return true;
+}
+
+[[nodiscard]] inline bool parseCursorVisibility(std::span<const std::byte> in,
+                                                CursorVisibilityMessage& out) noexcept {
+    ControlMessageType type{};
+    std::uint16_t len = 0U;
+    if (!peekControlMessageType(in, type, len) || type != ControlMessageType::CursorVisibility ||
+        len < 8U) {
+        return false;
+    }
+    const std::byte* p = in.data() + kControlHeaderBytes;
+    out.visible = (p[0] != std::byte{0});
+    out.sequence = readLe32(p + 4U);
     return true;
 }
 

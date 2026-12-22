@@ -229,6 +229,8 @@ std::atomic<std::uint64_t> g_tempFileCounter{0};
         {"showTelemetryHud", c.guest.showTelemetryHud},
         {"enableAudioPlayback", c.guest.enableAudioPlayback},
         {"audioExclusiveMode", c.guest.audioExclusiveMode},
+        {"autoMouseModeSwitch", c.guest.autoMouseModeSwitch},
+        {"grabSystemShortcuts", c.guest.grabSystemShortcuts},
         {"inputReleaseChord", c.guest.inputReleaseChord},
     };
 
@@ -344,6 +346,8 @@ std::atomic<std::uint64_t> g_tempFileCounter{0};
         c.guest.showTelemetryHud = g.value("showTelemetryHud", c.guest.showTelemetryHud);
         c.guest.enableAudioPlayback = g.value("enableAudioPlayback", c.guest.enableAudioPlayback);
         c.guest.audioExclusiveMode = g.value("audioExclusiveMode", c.guest.audioExclusiveMode);
+        c.guest.autoMouseModeSwitch = g.value("autoMouseModeSwitch", c.guest.autoMouseModeSwitch);
+        c.guest.grabSystemShortcuts = g.value("grabSystemShortcuts", c.guest.grabSystemShortcuts);
         c.guest.inputReleaseChord = g.value("inputReleaseChord", c.guest.inputReleaseChord);
     }
 

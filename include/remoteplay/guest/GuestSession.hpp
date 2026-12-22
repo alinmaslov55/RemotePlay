@@ -9,6 +9,8 @@
 #include "remoteplay/media/IAudioRenderer.hpp"
 #include "remoteplay/media/IVideoDecoder.hpp"
 #include "remoteplay/media/IVideoRenderer.hpp"
+#include "remoteplay/protocol/DataChannelProtocol.hpp"
+#include "remoteplay/protocol/InputProtocol.hpp"
 #include "remoteplay/protocol/LanDiscoveryProtocol.hpp"
 #include "remoteplay/protocol/SessionControlProtocol.hpp"
 #include "remoteplay/security/DeviceIdentity.hpp"
@@ -85,6 +87,7 @@ public:
     using StateChangedCallback = protocol::SessionStateMachine::StateChangedCallback;
     using ConfigCommittedCallback = std::function<void(const protocol::NegotiatedConfigCommit&)>;
     using NegotiationRejectedCallback = std::function<void(std::string_view explanation)>;
+    using CursorVisibilityCallback = std::function<void(bool visible)>;
 
     GuestSession();
     ~GuestSession();
@@ -97,6 +100,7 @@ public:
     void setStateChangedCallback(StateChangedCallback callback);
     void setConfigCommittedCallback(ConfigCommittedCallback callback);
     void setNegotiationRejectedCallback(NegotiationRejectedCallback callback);
+    void setCursorVisibilityCallback(CursorVisibilityCallback callback);
 
     /// Discovers a LAN Host automatically via mDNS / UDP multicast (optionally filtering by
     /// `expectedHostDeviceId`), then executes pinned TLS 1.3 + LanDirectOnly handshake and
@@ -125,6 +129,13 @@ public:
 
     /// Requests an immediate IDR keyframe from the Host over `control`.
     [[nodiscard]] core::Status requestKeyframe();
+
+    /// Serializes and dispatches an input wire packet over the matching input channel.
+    [[nodiscard]] core::Status sendInputPacket(const protocol::InputWirePacket& packet);
+
+    /// Sends pre-serialized wire bytes over `input-realtime` or `input-reliable`.
+    [[nodiscard]] core::Status sendRawInputBytes(protocol::DataChannelKind channel,
+                                                 std::span<const std::byte> bytes);
 
     /// Wait-free Latest-Frame-Wins pull of the newest decoded GPU frame (for externalRenderPull
     /// mode when GuestStreamViewport owns DXGI Flip-Model presentation on the main UI thread).

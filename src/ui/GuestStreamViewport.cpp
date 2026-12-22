@@ -1,5 +1,6 @@
 #include "remoteplay/ui/GuestStreamViewport.hpp"
 
+#include "remoteplay/core/Clock.hpp"
 #include "remoteplay/core/Logging.hpp"
 #include "remoteplay/media/VideoRendererFactory.hpp"
 #include "remoteplay/ui/SdlDxgiOverlayHost.hpp"
@@ -7,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <string>
 
 #ifdef _MSC_VER
@@ -139,6 +141,11 @@ struct GuestStreamViewport::Impl {
     std::unique_ptr<media::IVideoRenderer> renderer{};
     ImGuiD3D11Overlay overlay{};
 
+    input::GuestInputPipeline inputPipeline{};
+    input::GuestInputPipeline::SendCallback userInputSink{};
+    bool pendingEscapeChordHandled{false};
+    bool pendingReleaseGrabChord{false};
+
     std::optional<HotkeyChord> releaseMouseChord{};
     std::optional<HotkeyChord> toggleHudChord{};
     std::optional<HotkeyChord> cycleFullscreenChord{};
@@ -210,10 +217,17 @@ struct GuestStreamViewport::Impl {
                             hudInfo.codecSummary.c_str(), hudInfo.fps, hudInfo.rttMs,
                             hudInfo.bitrateKbps);
             }
+            const auto inpStats = inputPipeline.stats();
+            const char* inputModeLabel = "ABS Cursor";
+            if (cursorLocked) {
+                inputModeLabel = "LOCKED (Raw Rel)";
+            } else if (inpStats.grabState.manualReleased ||
+                       inpStats.activeEffectiveMode == input::MouseTrackingMode::Relative) {
+                inputModeLabel = "FREE (Click to Grab)";
+            }
             ImGui::TextDisabled("Input: %s  |  Release: %s  |  HUD: %s  |  Fullscreen: %s  |  "
                                 "Disconnect: %s",
-                                cursorLocked ? "LOCKED" : "FREE (Click to Grab)",
-                                config.hotkeys.releaseMouseChord.c_str(),
+                                inputModeLabel, config.hotkeys.releaseMouseChord.c_str(),
                                 config.hotkeys.toggleHudChord.c_str(),
                                 config.hotkeys.cycleFullscreenChord.c_str(),
                                 config.hotkeys.disconnectChord.c_str());
@@ -239,20 +253,49 @@ struct GuestStreamViewport::Impl {
         return renderer->presentBlank(hints);
     }
 
-    void applyCursorLockState(bool locked) noexcept {
+    void applyCursorLockState(bool locked, bool grabKeyboardToo = false) noexcept {
+        if (window != nullptr) {
+            (void)SDL_SetWindowRelativeMouseMode(window, locked);
+            (void)SDL_SetWindowMouseGrab(window, locked);
+            (void)SDL_SetWindowKeyboardGrab(window, locked || grabKeyboardToo);
+        }
         if (cursorLocked == locked) {
             return;
         }
         cursorLocked = locked;
-        if (window != nullptr) {
-            (void)SDL_SetWindowRelativeMouseMode(window, locked);
-            (void)SDL_SetWindowMouseGrab(window, locked);
-            (void)SDL_SetWindowKeyboardGrab(window, locked);
-        }
         emitAction(locked ? ViewportAction::CursorLocked : ViewportAction::CursorReleased);
     }
 
+    void applyGrabStateFromPipeline(const input::GuestGrabState& gs) noexcept {
+        applyCursorLockState(gs.relativeMouse, gs.grabKeyboard);
+    }
+
+    void updateInputViewportBounds() noexcept {
+        if (window == nullptr) {
+            return;
+        }
+        int winW = 0;
+        int winH = 0;
+        SDL_GetWindowSize(window, &winW, &winH);
+        const float w = static_cast<float>(std::max(1, winW));
+        const float h = static_cast<float>(std::max(1, winH));
+        input::VideoContentRect content{0.0F, 0.0F, w, h, 0U};
+        inputPipeline.setViewportBounds(w, h, content);
+    }
+
+    void configureSdlRawInputHints() noexcept {
+        (void)SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, "0");
+        (void)SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SPEED_SCALE, "1.0");
+        (void)SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_WARP_MOTION, "0");
+        (void)SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_MODE_CENTER, "1");
+        (void)SDL_SetHint(SDL_HINT_WINDOWS_RAW_KEYBOARD, "1");
+        (void)SDL_SetHint(SDL_HINT_WINDOWS_RAW_KEYBOARD_EXCLUDE_HOTKEYS, "0");
+    }
+
     void teardown() noexcept {
+        inputPipeline.setEnabled(false, core::nowUs());
+        inputPipeline.setSendCallback(nullptr);
+        inputPipeline.setGrabStateCallback(nullptr);
         if (window != nullptr && cursorLocked) {
             (void)SDL_SetWindowRelativeMouseMode(window, false);
             (void)SDL_SetWindowMouseGrab(window, false);
@@ -303,6 +346,23 @@ void GuestStreamViewport::setActionCallback(ActionCallback callback) {
     impl_->onAction = std::move(callback);
 }
 
+void GuestStreamViewport::setInputSink(InputSendCallback callback) {
+    impl_->userInputSink = std::move(callback);
+    impl_->inputPipeline.setSendCallback(impl_->userInputSink);
+}
+
+void GuestStreamViewport::setHostCursorVisible(bool visible) noexcept {
+    if (impl_->initialized) {
+        impl_->inputPipeline.setHostCursorVisible(visible, core::nowUs());
+    }
+}
+
+void GuestStreamViewport::tickInputCapture() noexcept {
+    if (impl_->initialized) {
+        impl_->inputPipeline.tick(core::nowUs());
+    }
+}
+
 core::Status GuestStreamViewport::initialize(const GuestViewportConfig& config,
                                              std::unique_ptr<media::IGpuContext> gpuContext,
                                              std::unique_ptr<media::IVideoRenderer> renderer) {
@@ -319,6 +379,8 @@ core::Status GuestStreamViewport::initialize(const GuestViewportConfig& config,
     impl_->toggleHudChord = parseHotkeyChord(config.hotkeys.toggleHudChord);
     impl_->cycleFullscreenChord = parseHotkeyChord(config.hotkeys.cycleFullscreenChord);
     impl_->disconnectChord = parseHotkeyChord(config.hotkeys.disconnectChord);
+
+    impl_->configureSdlRawInputHints();
 
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
         return core::makeError(core::ErrorCode::RendererError,
@@ -396,6 +458,24 @@ core::Status GuestStreamViewport::initialize(const GuestViewportConfig& config,
     }
 
     impl_->initialized = true;
+
+    input::GuestInputPipelineConfig inpCfg{};
+    inpCfg.mouseMode =
+        config.autoMouseModeSwitch ? config.mouseMode : input::MouseTrackingMode::Relative;
+    inpCfg.grabSystemShortcuts = config.grabSystemShortcuts;
+    inpCfg.mouseCoalesceWindowUs = 1000LL;
+    inpCfg.stateSyncIntervalUs = 250'000LL;
+    impl_->inputPipeline.setConfig(inpCfg);
+    impl_->inputPipeline.setSendCallback(impl_->userInputSink);
+    impl_->inputPipeline.setGrabStateCallback([this](const input::GuestGrabState& gs) {
+        if (impl_->initialized) {
+            impl_->applyGrabStateFromPipeline(gs);
+        }
+    });
+    impl_->updateInputViewportBounds();
+    impl_->inputPipeline.setEnabled(true, core::nowUs());
+    const bool hasSdlFocus = (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_INPUT_FOCUS) != 0U;
+    impl_->inputPipeline.setViewportFocused(hasSdlFocus, core::nowUs());
 
     if (config.displayMode != ViewportDisplayMode::Windowed) {
         if (auto dmSt = setDisplayMode(config.displayMode); !dmSt.has_value()) {
@@ -499,6 +579,7 @@ core::Status GuestStreamViewport::resize(std::uint32_t width, std::uint32_t heig
     if (impl_->window != nullptr && impl_->currentMode == ViewportDisplayMode::Windowed) {
         (void)SDL_SetWindowSize(impl_->window, static_cast<int>(width), static_cast<int>(height));
     }
+    impl_->updateInputViewportBounds();
     return impl_->renderer->resize(width, height);
 }
 
@@ -509,16 +590,22 @@ void GuestStreamViewport::setCursorLocked(bool locked) noexcept {
     if (locked && (!impl_->connected || !impl_->viewScreenGranted)) {
         return; // Never lock cursor on a disconnected or ViewScreen-revoked canvas
     }
-    impl_->applyCursorLockState(locked);
+    if (locked) {
+        impl_->inputPipeline.activateCapture(core::nowUs());
+    } else {
+        impl_->inputPipeline.handleLocalHotkeyTriggered(0U, true, core::nowUs());
+    }
+    impl_->applyCursorLockState(locked, impl_->config.grabSystemShortcuts);
 }
 
 void GuestStreamViewport::handleFocusChanged(bool focused) noexcept {
     if (!impl_->initialized) {
         return;
     }
+    impl_->inputPipeline.setViewportFocused(focused, core::nowUs());
     if (!focused) {
         // Automatic cursor unlock on focus loss so Alt-Tab / UAC never traps the user's mouse
-        impl_->applyCursorLockState(false);
+        impl_->applyCursorLockState(false, false);
     }
 }
 
@@ -527,19 +614,27 @@ bool GuestStreamViewport::processKeyChord(std::uint8_t activeModifiers, std::str
         return false;
     }
 
+    impl_->pendingEscapeChordHandled = false;
+    impl_->pendingReleaseGrabChord = false;
+
     if (impl_->releaseMouseChord.has_value() &&
         impl_->releaseMouseChord->matches(activeModifiers, keyName)) {
-        impl_->applyCursorLockState(false);
+        impl_->pendingEscapeChordHandled = true;
+        impl_->pendingReleaseGrabChord = true;
+        impl_->inputPipeline.handleLocalHotkeyTriggered(0U, true, core::nowUs());
+        impl_->applyCursorLockState(false, false);
         return true;
     }
     if (impl_->toggleHudChord.has_value() &&
         impl_->toggleHudChord->matches(activeModifiers, keyName)) {
+        impl_->pendingEscapeChordHandled = true;
         impl_->hudVisible = !impl_->hudVisible;
         impl_->emitAction(ViewportAction::HudToggled);
         return true;
     }
     if (impl_->cycleFullscreenChord.has_value() &&
         impl_->cycleFullscreenChord->matches(activeModifiers, keyName)) {
+        impl_->pendingEscapeChordHandled = true;
         const auto nextMode = (impl_->currentMode == ViewportDisplayMode::Windowed)
                                   ? ViewportDisplayMode::BorderlessFullscreen
                                   : ViewportDisplayMode::Windowed;
@@ -548,7 +643,10 @@ bool GuestStreamViewport::processKeyChord(std::uint8_t activeModifiers, std::str
     }
     if (impl_->disconnectChord.has_value() &&
         impl_->disconnectChord->matches(activeModifiers, keyName)) {
-        impl_->applyCursorLockState(false);
+        impl_->pendingEscapeChordHandled = true;
+        impl_->pendingReleaseGrabChord = true;
+        impl_->inputPipeline.handleLocalHotkeyTriggered(0U, true, core::nowUs());
+        impl_->applyCursorLockState(false, false);
         impl_->emitAction(ViewportAction::DisconnectRequested);
         return true;
     }
@@ -562,10 +660,11 @@ core::Status GuestStreamViewport::setViewScreenGranted(bool granted) {
     }
     impl_->viewScreenGranted = granted;
     impl_->hudInfo.viewScreenGranted = granted;
+    impl_->inputPipeline.setEnabled(granted && impl_->connected, core::nowUs());
 
     if (!granted) {
         // Instant cursor unlock + immediate pure-black swapchain clear
-        impl_->applyCursorLockState(false);
+        impl_->applyCursorLockState(false, false);
         return impl_->clearAndPresentBlank("Host revoked ViewScreen permission.");
     }
 
@@ -583,7 +682,8 @@ core::Status GuestStreamViewport::notifyDisconnected(std::string_view reason) {
     }
     impl_->connected = false;
     impl_->hudInfo.connected = false;
-    impl_->applyCursorLockState(false);
+    impl_->inputPipeline.setEnabled(false, core::nowUs());
+    impl_->applyCursorLockState(false, false);
     return impl_->clearAndPresentBlank(reason);
 }
 
@@ -662,6 +762,7 @@ bool GuestStreamViewport::handleSdlEvent(const void* sdlEventPtr) {
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: {
         const auto w = static_cast<std::uint32_t>(std::max(1, ev.window.data1));
         const auto h = static_cast<std::uint32_t>(std::max(1, ev.window.data2));
+        impl_->updateInputViewportBounds();
         (void)impl_->renderer->resize(w, h);
         break;
     }
@@ -675,20 +776,86 @@ bool GuestStreamViewport::handleSdlEvent(const void* sdlEventPtr) {
         handleFocusChanged(true);
         break;
 
+    case SDL_EVENT_MOUSE_MOTION:
+        if (impl_->connected && impl_->viewScreenGranted) {
+            impl_->inputPipeline.onMouseMotion(input::RawMouseMotionInput{
+                .x = ev.motion.x,
+                .y = ev.motion.y,
+                .dx = static_cast<std::int32_t>(std::llround(ev.motion.xrel)),
+                .dy = static_cast<std::int32_t>(std::llround(ev.motion.yrel)),
+                .timestampUs = core::nowUs(),
+            });
+        }
+        break;
+
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        if (impl_->config.autoLockCursorOnFocus && !impl_->cursorLocked && impl_->connected &&
-            impl_->viewScreenGranted) {
-            setCursorLocked(true);
+    case SDL_EVENT_MOUSE_BUTTON_UP: {
+        const bool pressed = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+        if (pressed && impl_->connected && impl_->viewScreenGranted) {
+            impl_->inputPipeline.activateCapture(core::nowUs());
+            if (impl_->config.autoLockCursorOnFocus && !impl_->cursorLocked &&
+                (!impl_->config.autoMouseModeSwitch ||
+                 impl_->inputPipeline.effectiveMouseMode() == input::MouseTrackingMode::Relative)) {
+                setCursorLocked(true);
+            }
+        }
+        if (impl_->connected && impl_->viewScreenGranted) {
+            impl_->inputPipeline.onMouseButton(input::RawMouseButtonInput{
+                .sdlButton = ev.button.button,
+                .down = pressed,
+                .x = ev.button.x,
+                .y = ev.button.y,
+                .timestampUs = core::nowUs(),
+            });
+        }
+        break;
+    }
+
+    case SDL_EVENT_MOUSE_WHEEL:
+        if (impl_->connected && impl_->viewScreenGranted) {
+            const float sign = (ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) ? -1.0F : 1.0F;
+            const auto dx = static_cast<std::int16_t>(std::clamp(
+                std::lround(static_cast<double>(ev.wheel.x) * sign * 120.0), -32768L, 32767L));
+            const auto dy = static_cast<std::int16_t>(std::clamp(
+                std::lround(static_cast<double>(ev.wheel.y) * sign * 120.0), -32768L, 32767L));
+            impl_->inputPipeline.onMouseWheel(input::RawMouseWheelInput{
+                .deltaX = dx,
+                .deltaY = dy,
+                .highResolution = true,
+                .timestampUs = core::nowUs(),
+            });
         }
         break;
 
     case SDL_EVENT_KEY_DOWN: {
+        bool matchedChord = false;
         const char* name = SDL_GetKeyName(ev.key.key);
         if (name != nullptr && name[0] != '\0') {
-            (void)processKeyChord(modifiersFromSdl(ev.key.mod), name);
+            matchedChord = processKeyChord(modifiersFromSdl(ev.key.mod), name);
+        }
+        if (matchedChord) {
+            impl_->inputPipeline.suppressKeyUpOnce(static_cast<std::uint16_t>(ev.key.scancode));
+        } else if (impl_->connected && impl_->viewScreenGranted) {
+            impl_->inputPipeline.onKeyEvent(input::RawKeyEventInput{
+                .sdlScancode = static_cast<std::uint16_t>(ev.key.scancode),
+                .down = true,
+                .repeat = ev.key.repeat,
+                .timestampUs = core::nowUs(),
+            });
         }
         break;
     }
+
+    case SDL_EVENT_KEY_UP:
+        if (impl_->connected && impl_->viewScreenGranted) {
+            impl_->inputPipeline.onKeyEvent(input::RawKeyEventInput{
+                .sdlScancode = static_cast<std::uint16_t>(ev.key.scancode),
+                .down = false,
+                .repeat = false,
+                .timestampUs = core::nowUs(),
+            });
+        }
+        break;
 
     default:
         break;
@@ -746,6 +913,10 @@ bool GuestStreamViewport::isBlanked() const noexcept {
 
 bool GuestStreamViewport::isZeroCopyFlipModel() const noexcept {
     return impl_ && impl_->initialized && impl_->renderer != nullptr;
+}
+
+input::GuestInputPipelineStats GuestStreamViewport::inputStats() const noexcept {
+    return impl_ ? impl_->inputPipeline.stats() : input::GuestInputPipelineStats{};
 }
 
 media::RendererStats GuestStreamViewport::rendererStats() const noexcept {

@@ -77,6 +77,8 @@ struct LiveUiCoordinator {
     std::optional<std::string> pendingCodecSummary{};
     std::optional<std::string> pendingRejectBanner{};
     std::atomic<bool> disconnectViewportRequested{false};
+    std::atomic<bool> pendingHostCursorVisibilityUpdate{false};
+    std::atomic<bool> latestHostCursorVisible{true};
 
     // Live FPS calculation for Host / Guest telemetry
     std::int64_t lastStatsSampleUs{0};
@@ -378,6 +380,9 @@ struct LiveUiCoordinator {
         vpCfg.enableHdr10 = controller.appConfig().video.colorSpace.hdr.enabled;
         vpCfg.prefer10BitOutput = (controller.appConfig().video.colorSpace.bitDepth >= 10U);
         vpCfg.showHudInitially = controller.appConfig().guest.showTelemetryHud;
+        vpCfg.autoMouseModeSwitch = controller.appConfig().guest.autoMouseModeSwitch;
+        vpCfg.grabSystemShortcuts = controller.appConfig().guest.grabSystemShortcuts;
+        vpCfg.hotkeys.releaseMouseChord = controller.appConfig().guest.inputReleaseChord;
 
         vp->setActionCallback([this](ViewportAction action) {
             if (action == ViewportAction::DisconnectRequested ||
@@ -424,6 +429,12 @@ struct LiveUiCoordinator {
             disconnectViewportRequested.store(true, std::memory_order_release);
             snapshotDirty.store(true, std::memory_order_release);
         });
+        latestHostCursorVisible.store(true, std::memory_order_release);
+        pendingHostCursorVisibilityUpdate.store(false, std::memory_order_release);
+        sess->setCursorVisibilityCallback([this](bool visible) {
+            latestHostCursorVisible.store(visible, std::memory_order_release);
+            pendingHostCursorVisibilityUpdate.store(true, std::memory_order_release);
+        });
 
         auto connSt = sess->connectDirect(gsCfg, hostAddr, hostPort, expectedTlsFp,
                                           std::move(gsDeps), targetHostId);
@@ -446,6 +457,13 @@ struct LiveUiCoordinator {
         lastGuestPresentedFrames = 0U;
         viewport = std::move(vp);
         guestSession = std::move(sess);
+
+        viewport->setInputSink(
+            [this](protocol::DataChannelKind ch, std::span<const std::byte> raw) {
+                if (guestSession) {
+                    (void)guestSession->sendRawInputBytes(ch, raw);
+                }
+            });
 
         shell.setExternalEventCallback([this](const void* sdlEv) {
             if (viewport && viewport->isInitialized()) {
@@ -726,8 +744,14 @@ struct LiveUiCoordinator {
             }
         }
 
-        // 2. Drive active GuestStreamViewport presentation directly on the main UI thread
+        // 2. Drive active GuestStreamViewport presentation & 1 ms input flush on the main UI thread
         if (guestSession && viewport) {
+            if (pendingHostCursorVisibilityUpdate.exchange(false, std::memory_order_acq_rel)) {
+                viewport->setHostCursorVisible(
+                    latestHostCursorVisible.load(std::memory_order_acquire));
+            }
+            viewport->tickInputCapture();
+
             const auto gsState = guestSession->state();
             if (disconnectViewportRequested.load(std::memory_order_acquire) ||
                 gsState == protocol::SessionState::Terminated ||

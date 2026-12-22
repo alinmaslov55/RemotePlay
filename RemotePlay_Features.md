@@ -213,7 +213,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `NET-005` | Signaling Server (WebSocket Rendezvous, Auth & ICE Exchange) | Server | Phase 5 | P0 | `FND-001`, `FND-002` | `Not Started` |
 | `NET-006` | Internet NAT Traversal (STUN / coturn TURN Relay & Fast Reconnect) | Shared | Phase 5 | P0 | `NET-001`, `NET-005` | `Not Started` |
 | `INP-001` | Compact Binary Input Wire Protocol & Periodic State Synchronization | Shared | Phase 2 | P0 | `FND-002` | `Done` |
-| `INP-002` | Guest High-Polling Raw Input Capture (Scancodes & Relative/Abs Mouse) | Guest | Phase 2 | P0 | `INP-001`, `FND-004` | `Not Started` |
+| `INP-002` | Guest High-Polling Raw Input Capture (Scancodes & Relative/Abs Mouse) | Guest | Phase 2 | P0 | `INP-001`, `FND-004` | `Done` |
 | `INP-003` | Host Keyboard & Mouse Injector (`SendInput` + UIPI Elevation Helper) | Host | Phase 2 | P0 | `INP-001`, `SEC-004` | `Not Started` |
 | `INP-004` | Guest Gamepad Capture (XInput/HID) & Haptic Rumble Playback | Guest | Phase 4 | P0 | `INP-001`, `FND-004` | `Not Started` |
 | `INP-005` | Host Virtual Gamepad Abstraction & Modern Windows VHF/UMDF2 HID Driver | Host | Phase 4 | P0 | `INP-001`, `SEC-004` | `Not Started` |
@@ -742,7 +742,7 @@ flowchart TD
   - Serialization + deserialization `< 200 ns` per packet; passes 1M-iteration fuzz test with zero crashes or out-of-bounds reads.
 
 #### `INP-002` — Guest High-Polling Raw Input Capture (Keyboard Scancodes & Relative/Absolute Mouse)
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Guest` | **Phase:** `Phase 2` | **Priority:** `P0`
 - **Dependencies:** `INP-001`, `FND-004`
 - **What Needs to Be Done:**

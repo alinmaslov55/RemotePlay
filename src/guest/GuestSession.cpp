@@ -77,6 +77,7 @@ struct GuestSession::Impl {
     mutable std::mutex cbMutex{};
     ConfigCommittedCallback onCommittedCb{};
     NegotiationRejectedCallback onRejectedCb{};
+    CursorVisibilityCallback onCursorVisibilityCb{};
 
     // Snapshot guard
     mutable std::mutex stateMutex{};
@@ -745,6 +746,16 @@ struct GuestSession::Impl {
             ev.bytes.assign(payload.begin(), payload.end());
             enqueueEvent(std::move(ev));
         });
+        dataMux.onCursorVisibilityReceived([this](const protocol::CursorVisibilityMessage& msg) {
+            CursorVisibilityCallback cb;
+            {
+                std::lock_guard<std::mutex> lock(cbMutex);
+                cb = onCursorVisibilityCb;
+            }
+            if (cb) {
+                cb(msg.visible);
+            }
+        });
         dataMux.onDeadPeer([this](network::DeadPeerReason reason) {
             ControlEvent ev{};
             ev.kind = EventKind::DeadPeer;
@@ -911,6 +922,11 @@ void GuestSession::setNegotiationRejectedCallback(NegotiationRejectedCallback ca
     impl_->onRejectedCb = std::move(callback);
 }
 
+void GuestSession::setCursorVisibilityCallback(CursorVisibilityCallback callback) {
+    std::lock_guard<std::mutex> lock(impl_->cbMutex);
+    impl_->onCursorVisibilityCb = std::move(callback);
+}
+
 core::Status
 GuestSession::connectViaLanDiscovery(const GuestSessionConfig& config,
                                      GuestSessionDependencies deps,
@@ -1068,6 +1084,33 @@ core::Status GuestSession::requestKeyframe() {
     }
     return impl_->dataMux.send(protocol::DataChannelKind::Control,
                                std::span<const std::byte>(buf.data(), n));
+}
+
+core::Status GuestSession::sendInputPacket(const protocol::InputWirePacket& packet) {
+    if (!impl_ || impl_->stateMachine.currentState() != protocol::SessionState::Streaming) {
+        return core::makeError(core::ErrorCode::NotInitialized,
+                               "GuestSession input requires Streaming state");
+    }
+    const bool isRealtime = std::holds_alternative<protocol::MouseMoveRelMessage>(packet) ||
+                            std::holds_alternative<protocol::MouseMoveAbsMessage>(packet);
+    const auto channel = isRealtime ? protocol::DataChannelKind::InputRealtime
+                                    : protocol::DataChannelKind::InputReliable;
+    std::array<std::byte, protocol::kMaxInputWirePacketBytes> buf{};
+    const std::size_t n = protocol::serializeInputPacket(buf, packet);
+    if (n == 0U) {
+        return core::makeError(core::ErrorCode::InvalidArgument,
+                               "Failed to serialize InputWirePacket");
+    }
+    return impl_->dataMux.send(channel, std::span<const std::byte>(buf.data(), n));
+}
+
+core::Status GuestSession::sendRawInputBytes(protocol::DataChannelKind channel,
+                                             std::span<const std::byte> bytes) {
+    if (!impl_ || impl_->stateMachine.currentState() != protocol::SessionState::Streaming) {
+        return core::makeError(core::ErrorCode::NotInitialized,
+                               "GuestSession input requires Streaming state");
+    }
+    return impl_->dataMux.send(channel, bytes);
 }
 
 bool GuestSession::tryAcquireLatestDecodedFrame(core::GpuVideoFrame& out) noexcept {

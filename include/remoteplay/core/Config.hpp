@@ -37,6 +37,8 @@ struct GuestConfig {
     bool showTelemetryHud{true};
     bool enableAudioPlayback{true};
     bool audioExclusiveMode{false};
+    bool autoMouseModeSwitch{true};
+    bool grabSystemShortcuts{true};
     std::string inputReleaseChord{"Ctrl+Alt+Shift+G"};
 
     [[nodiscard]] bool operator==(const GuestConfig&) const = default;

@@ -5,6 +5,7 @@
 #include "remoteplay/core/StoppableWorker.hpp"
 #include "remoteplay/core/TripleBufferMailbox.hpp"
 #include "remoteplay/core/WaitableSignal.hpp"
+#include "remoteplay/input/InputStateSync.hpp"
 #include "remoteplay/media/AudioCaptureFactory.hpp"
 #include "remoteplay/media/AudioCodecFactory.hpp"
 #include "remoteplay/media/EncoderCapabilityRegistry.hpp"
@@ -16,6 +17,7 @@
 #include "remoteplay/network/NetworkRuntime.hpp"
 #include "remoteplay/network/PeerConnection.hpp"
 #include "remoteplay/network/RtpMediaTransport.hpp"
+#include "remoteplay/protocol/InputProtocol.hpp"
 #include "remoteplay/security/PairingHandshake.hpp"
 
 #include <array>
@@ -128,6 +130,38 @@ struct HostSession::Impl {
     core::TripleBufferMailbox<core::GpuVideoFrame> captureMailbox{};
     core::WaitableSignal captureSignal{};
     core::StoppableWorker captureWorker{};
+
+    // Input reconciliation & cursor visibility telemetry
+    std::mutex inputMutex{};
+    input::HostInputStateReconciler inputReconciler{};
+    bool hasSentCursorVisibility{false};
+    bool lastCursorVisible{true};
+    std::uint32_t cursorVisibilitySeq{0U};
+
+    void handleIncomingInputBytes(std::span<const std::byte> bytes) {
+        if (!deps.inputInjector || !streamingActive.load(std::memory_order_acquire)) {
+            return;
+        }
+        protocol::InputWirePacket packet{};
+        if (!protocol::parseInputPacket(bytes, packet)) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(inputMutex);
+        auto& inj = *deps.inputInjector;
+        if (const auto* k = std::get_if<protocol::KeyEventMessage>(&packet)) {
+            inputReconciler.applyKeyEvent(*k, inj);
+        } else if (const auto* rel = std::get_if<protocol::MouseMoveRelMessage>(&packet)) {
+            inputReconciler.applyMouseMoveRel(*rel, inj);
+        } else if (const auto* abs = std::get_if<protocol::MouseMoveAbsMessage>(&packet)) {
+            inputReconciler.applyMouseMoveAbs(*abs, inj);
+        } else if (const auto* btn = std::get_if<protocol::MouseButtonMessage>(&packet)) {
+            inputReconciler.applyMouseButton(*btn, inj);
+        } else if (const auto* wh = std::get_if<protocol::MouseWheelMessage>(&packet)) {
+            inputReconciler.applyMouseWheel(*wh, inj);
+        } else if (const auto* sync = std::get_if<protocol::InputStateSyncMessage>(&packet)) {
+            inputReconciler.applyStateSync(*sync, inj, true);
+        }
+    }
     core::StoppableWorker encodeWorker{};
     std::atomic<bool> streamingActive{false};
     std::atomic<bool> forceIdrRequested{false};
@@ -375,6 +409,8 @@ struct HostSession::Impl {
         if (deps.videoEncoder) {
             deps.videoEncoder->requestIdr();
         }
+        hasSentCursorVisibility = false;
+        lastCursorVisible = true;
         streamingActive.store(true, std::memory_order_release);
 
         // Optional audio streaming (encode -> SRTP)
@@ -424,9 +460,18 @@ struct HostSession::Impl {
             }
 
             (void)captureMailbox.publish(**frameRes);
+            const auto cursor = deps.videoCapture->latestCursor();
             deps.videoCapture->releaseFrame();
             framesCaptured.fetch_add(1U, std::memory_order_relaxed);
             captureSignal.notifyOne();
+
+            if (!hasSentCursorVisibility || cursor.visible != lastCursorVisible) {
+                hasSentCursorVisibility = true;
+                lastCursorVisible = cursor.visible;
+                if (dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
+                    (void)dataMux.sendCursorVisibility(cursor.visible, ++cursorVisibilitySeq);
+                }
+            }
         }
     }
 
@@ -533,7 +578,8 @@ struct HostSession::Impl {
                                             std::uint16_t disconnectCode = 0U) noexcept {
         stopStreamingWorkers();
         if (deps.inputInjector) {
-            deps.inputInjector->releaseAllRemoteInputs();
+            std::lock_guard<std::mutex> lock(inputMutex);
+            inputReconciler.releaseAll(*deps.inputInjector);
         }
         if (sendDisconnectToGuest && dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
             (void)dataMux.sendDisconnectImmediate(disconnectCode);
@@ -867,6 +913,10 @@ struct HostSession::Impl {
             channelsOpen.store(true, std::memory_order_release);
             maybeSignalTransportReady();
         });
+        dataMux.onInputRealtime(
+            [this](std::span<const std::byte> payload) { handleIncomingInputBytes(payload); });
+        dataMux.onInputReliable(
+            [this](std::span<const std::byte> payload) { handleIncomingInputBytes(payload); });
         dataMux.onControlMessage([this](std::span<const std::byte> payload) {
             ControlEvent ev{};
             ev.kind = EventKind::ControlPayload;
@@ -876,7 +926,8 @@ struct HostSession::Impl {
         dataMux.onDeadPeer([this](network::DeadPeerReason reason) {
             // Immediate failsafe release on dead peer
             if (deps.inputInjector) {
-                deps.inputInjector->releaseAllRemoteInputs();
+                std::lock_guard<std::mutex> lock(inputMutex);
+                inputReconciler.releaseAll(*deps.inputInjector);
             }
             ControlEvent ev{};
             ev.kind = EventKind::DeadPeer;
