@@ -1,6 +1,7 @@
 #include "remoteplay/core/Ids.hpp"
 #include "remoteplay/core/MemoryPool.hpp"
 #include "remoteplay/core/Permissions.hpp"
+#include "remoteplay/protocol/InputProtocol.hpp"
 #include "remoteplay/protocol/ReedSolomonFec.hpp"
 
 #include <array>
@@ -171,7 +172,83 @@ void bmCauchyRsFecDecode32x6(benchmark::State& state) {
                             static_cast<std::int64_t>(kData * kShardLen));
 }
 
+void bmInputProtocolRoundTripKeyEvent(benchmark::State& state) {
+    using namespace remoteplay::protocol;
+    std::array<std::byte, kKeyEventBytes> buf{};
+    KeyEventMessage msg{
+        .flags = static_cast<std::uint8_t>(kKeyFlagDown | kKeyFlagExtended),
+        .sequence = 1U,
+        .timestampUs = 123456U,
+        .scancode = 0x1EU,
+    };
+    KeyEventMessage out{};
+
+    for (auto _ : state) {
+        ++msg.sequence;
+        std::size_t n = serializeKeyEvent(buf, msg);
+        bool ok = parseKeyEvent(std::span<const std::byte>(buf.data(), n), out);
+        benchmark::DoNotOptimize(n);
+        benchmark::DoNotOptimize(ok);
+        benchmark::DoNotOptimize(out);
+    }
+}
+
+void bmInputProtocolRoundTripGamepadState(benchmark::State& state) {
+    using namespace remoteplay::protocol;
+    std::array<std::byte, kGamepadStateBytes> buf{};
+    GamepadStateMessage msg{
+        .controllerSlot = 0U,
+        .sequence = 1U,
+        .timestampUs = 123456U,
+        .buttonsMask = 0xF00DU,
+        .leftStickX = -12000,
+        .leftStickY = 18000,
+        .rightStickX = 9000,
+        .rightStickY = -6000,
+        .leftTrigger = 32768U,
+        .rightTrigger = 16384U,
+    };
+    GamepadStateMessage out{};
+
+    for (auto _ : state) {
+        ++msg.sequence;
+        std::size_t n = serializeGamepadState(buf, msg);
+        bool ok = parseGamepadState(std::span<const std::byte>(buf.data(), n), out);
+        benchmark::DoNotOptimize(n);
+        benchmark::DoNotOptimize(ok);
+        benchmark::DoNotOptimize(out);
+    }
+}
+
+void bmInputProtocolRoundTripStateSync(benchmark::State& state) {
+    using namespace remoteplay::protocol;
+    std::array<std::byte, kInputStateSyncBytes> buf{};
+    InputStateSyncMessage msg{
+        .flags = 0U,
+        .sequence = 1U,
+        .timestampUs = 123456U,
+        .syncEpoch = 7U,
+        .mouseButtonsMask = 0x05U,
+        .activeGamepadSlotsMask = 0x01U,
+    };
+    msg.keys.set(0x1EU, false, true);
+    msg.keys.set(0x4BU, true, true);
+    InputStateSyncMessage out{};
+
+    for (auto _ : state) {
+        ++msg.sequence;
+        std::size_t n = serializeInputStateSync(buf, msg);
+        bool ok = parseInputStateSync(std::span<const std::byte>(buf.data(), n), out);
+        benchmark::DoNotOptimize(n);
+        benchmark::DoNotOptimize(ok);
+        benchmark::DoNotOptimize(out);
+    }
+}
+
 BENCHMARK(bmBinaryInputPackUnpack);
+BENCHMARK(bmInputProtocolRoundTripKeyEvent);
+BENCHMARK(bmInputProtocolRoundTripGamepadState);
+BENCHMARK(bmInputProtocolRoundTripStateSync);
 BENCHMARK(bmDeviceIdHexRoundTrip);
 BENCHMARK(bmPermissionBitmaskCheck);
 BENCHMARK(bmSharedPoolFanOut3Guests);

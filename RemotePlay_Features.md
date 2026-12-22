@@ -212,7 +212,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `NET-004` | Direct LAN Discovery (mDNS/UDP) & Zero-Server LAN Handshake | Dual-Mode | Phase 1 | P0 | `NET-001` | `Done` |
 | `NET-005` | Signaling Server (WebSocket Rendezvous, Auth & ICE Exchange) | Server | Phase 5 | P0 | `FND-001`, `FND-002` | `Not Started` |
 | `NET-006` | Internet NAT Traversal (STUN / coturn TURN Relay & Fast Reconnect) | Shared | Phase 5 | P0 | `NET-001`, `NET-005` | `Not Started` |
-| `INP-001` | Compact Binary Input Wire Protocol & Periodic State Synchronization | Shared | Phase 2 | P0 | `FND-002` | `Not Started` |
+| `INP-001` | Compact Binary Input Wire Protocol & Periodic State Synchronization | Shared | Phase 2 | P0 | `FND-002` | `Done` |
 | `INP-002` | Guest High-Polling Raw Input Capture (Scancodes & Relative/Abs Mouse) | Guest | Phase 2 | P0 | `INP-001`, `FND-004` | `Not Started` |
 | `INP-003` | Host Keyboard & Mouse Injector (`SendInput` + UIPI Elevation Helper) | Host | Phase 2 | P0 | `INP-001`, `SEC-004` | `Not Started` |
 | `INP-004` | Guest Gamepad Capture (XInput/HID) & Haptic Rumble Playback | Guest | Phase 4 | P0 | `INP-001`, `FND-004` | `Not Started` |
@@ -725,7 +725,7 @@ flowchart TD
 ### Domain `INP` — Low-Latency Input Protocol, KBM Injection & Virtual Gamepad
 
 #### `INP-001` — Compact Binary Input Wire Protocol & Periodic Full-State Synchronization
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Shared` | **Phase:** `Phase 2` | **Priority:** `P0`
 - **Dependencies:** `FND-002`
 - **What Needs to Be Done:**

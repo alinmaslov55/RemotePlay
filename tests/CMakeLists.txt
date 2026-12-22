@@ -1,47 +1,26 @@
-set(
-    RP_TEST_SOURCES
-    application_controller_test.cpp
-    audio_codec_engine_test.cpp
-    cli_options_test.cpp
-    concurrency_test.cpp
-    config_test.cpp
-    core_types_test.cpp
-    datachannel_mux_test.cpp
-    device_identity_security_test.cpp
-    encoder_capabilities_test.cpp
-    fuzz_property_test.cpp
-    interfaces_test.cpp
-    lan_direct_test.cpp
-    logging_test.cpp
-    mock_pipeline_test.cpp
-    pairing_and_trust_test.cpp
-    peer_connection_test.cpp
-    rtp_media_transport_test.cpp
-    session_state_negotiation_test.cpp
-    single_instance_test.cpp
-    smoke_test.cpp
-    test_alloc_tracker.cpp
-)
+file(GLOB RP_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*_test.cpp")
+file(GLOB RP_TEST_SUPPORT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test_*.cpp")
+list(APPEND RP_TEST_SOURCES ${RP_TEST_SUPPORT_SOURCES})
 
 if(WIN32)
+    file(GLOB RP_WIN_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/windows/*_test.cpp")
+    list(APPEND RP_TEST_SOURCES ${RP_WIN_TEST_SOURCES})
+else()
+    list(FILTER RP_TEST_SOURCES EXCLUDE REGEX "_win_test\\.cpp$")
     list(
-        APPEND
+        FILTER
         RP_TEST_SOURCES
-        d3d11_renderer_test.cpp
-        dec002_color_hdr_test.cpp
-        dxgi_capture_test.cpp
-        gpu_csc_test.cpp
-        guest_viewport_test.cpp
-        hw_decoder_test.cpp
-        nvenc_encoder_test.cpp
-        phase1_5_hardening_test.cpp
-        ui_shell_test.cpp
-        wasapi_audio_capture_test.cpp
-        wasapi_audio_renderer_test.cpp
+        EXCLUDE
+        REGEX
+            "(d3d11_renderer|dec002_color_hdr|dxgi_capture|gpu_csc|guest_viewport|hw_decoder|nvenc_encoder|phase1_5_hardening|ui_shell|wasapi_audio_capture|wasapi_audio_renderer)_test\\.cpp$"
     )
 endif()
 
+list(REMOVE_DUPLICATES RP_TEST_SOURCES)
+list(SORT RP_TEST_SOURCES)
+
 add_executable(rp_tests ${RP_TEST_SOURCES})
+target_include_directories(rp_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 
 if(WIN32)
     target_include_directories(rp_tests SYSTEM PRIVATE ${FFMPEG_INCLUDE_DIRS})
@@ -59,31 +38,30 @@ target_link_libraries(
         GTest::gmock
         GTest::gtest
         libSRTP::srtp2
-        RemotePlay::Core
-        RemotePlay::Protocol
-        RemotePlay::Security
-        RemotePlay::Media
-        RemotePlay::Network
-        RemotePlay::Input
-        RemotePlay::Host
-        RemotePlay::Guest
-        RemotePlay::Session
-        RemotePlay::UI
+        RemotePlay::AllModules
 )
 
 include(GoogleTest)
 gtest_discover_tests(rp_tests)
 
-add_executable(
-    rp_benchmarks
-    protocol_benchmark.cpp
-    smoke_benchmark.cpp
-)
+file(GLOB RP_BENCHMARK_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*_benchmark.cpp")
+if(WIN32)
+    file(GLOB RP_WIN_BENCH_SOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/windows/*_benchmark.cpp"
+    )
+    list(APPEND RP_BENCHMARK_SOURCES ${RP_WIN_BENCH_SOURCES})
+else()
+    list(FILTER RP_BENCHMARK_SOURCES EXCLUDE REGEX "_win_benchmark\\.cpp$")
+endif()
+list(REMOVE_DUPLICATES RP_BENCHMARK_SOURCES)
+list(SORT RP_BENCHMARK_SOURCES)
+
+add_executable(rp_benchmarks ${RP_BENCHMARK_SOURCES})
+target_include_directories(rp_benchmarks PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 
 target_link_libraries(
     rp_benchmarks
     PRIVATE
         benchmark::benchmark_main
-        RemotePlay::Core
-        RemotePlay::Protocol
+        RemotePlay::AllModules
 )
