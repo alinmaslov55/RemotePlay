@@ -1704,6 +1704,9 @@ std::unique_ptr<IVideoEncoder> createPlatformVideoEncoder(EncoderVendor vendor) 
     if (vendor == EncoderVendor::AmdAmf) {
         return createAmfVideoEncoder();
     }
+    if (vendor == EncoderVendor::IntelQsv) {
+        return createQsvVideoEncoder();
+    }
     return nullptr;
 }
 

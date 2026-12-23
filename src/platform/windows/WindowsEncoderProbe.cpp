@@ -21,6 +21,7 @@
 #include <AMF/components/VideoEncoderVCE.h>
 #include <AMF/core/Context.h>
 #include <AMF/core/Factory.h>
+#include <vpl/mfx.h>
 // clang-format on
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -360,15 +361,17 @@ void probeAmdAmfAdapter(IDXGIAdapter1* adapter, AdapterEncoderProfile& profile) 
     context->Terminate();
 }
 
-/// Safely probes Intel QSV / oneVPL runtime availability.
+/// Probes real Intel QuickSync / oneVPL 2.x hardware encoder capabilities on a specific Intel
+/// IDXGIAdapter1 by matching its LUID/DeviceID against enumerated oneVPL D3D11 implementations.
 void probeIntelQsvAdapter(IDXGIAdapter1* adapter, AdapterEncoderProfile& profile) noexcept {
     profile.vendor = EncoderVendor::IntelQsv;
 
-    ScopedLibrary vplLib(L"libvpl.dll");
-    if (!vplLib.loaded()) {
+    DXGI_ADAPTER_DESC1 adDesc{};
+    if (adapter == nullptr || FAILED(adapter->GetDesc1(&adDesc))) {
         return;
     }
 
+    // Confirm D3D11 hardware video support on this exact Intel adapter.
     constexpr D3D_FEATURE_LEVEL kLevels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     ComPtr<ID3D11Device> d3dDevice;
     ComPtr<ID3D11DeviceContext> d3dContext;
@@ -378,19 +381,152 @@ void probeIntelQsvAdapter(IDXGIAdapter1* adapter, AdapterEncoderProfile& profile
         return;
     }
 
-    profile.capabilities.h264 = {.supported = true,
-                                 .supportsIntraRefresh = true,
-                                 .maxWidth = 4096,
-                                 .maxHeight = 2160,
-                                 .maxFps = 120};
-    profile.capabilities.hevc = {.supported = true,
-                                 .supports10Bit = true,
-                                 .supportsIntraRefresh = true,
-                                 .maxWidth = 4096,
-                                 .maxHeight = 2160,
-                                 .maxFps = 120};
+    mfxLoader loader = ::MFXLoad();
+    if (loader == nullptr) {
+        return;
+    }
+
+    struct LoaderGuard {
+        mfxLoader l;
+        ~LoaderGuard() noexcept {
+            if (l != nullptr) {
+                ::MFXUnload(l);
+            }
+        }
+    } loaderGuard{loader};
+
+    mfxConfig cfg = ::MFXCreateConfig(loader);
+    if (cfg != nullptr) {
+        mfxVariant implVal{};
+        implVal.Type = MFX_VARIANT_TYPE_U32;
+        implVal.Data.U32 = MFX_IMPL_TYPE_HARDWARE;
+        (void)::MFXSetConfigFilterProperty(
+            cfg, reinterpret_cast<const mfxU8*>("mfxImplDescription.Impl"), implVal);
+
+        mfxVariant accelVal{};
+        accelVal.Type = MFX_VARIANT_TYPE_U32;
+        accelVal.Data.U32 = MFX_ACCEL_MODE_VIA_D3D11;
+        (void)::MFXSetConfigFilterProperty(
+            cfg, reinterpret_cast<const mfxU8*>("mfxImplDescription.AccelerationMode"), accelVal);
+    }
+
+    std::uint8_t targetLuid[8]{};
+    std::memcpy(targetLuid, &adDesc.AdapterLuid, sizeof(targetLuid));
+
+    for (mfxU32 idx = 0U;; ++idx) {
+        mfxHDL descHdl = nullptr;
+        const mfxStatus st =
+            ::MFXEnumImplementations(loader, idx, MFX_IMPLCAPS_IMPLDESCSTRUCTURE, &descHdl);
+        if (st == MFX_ERR_NOT_FOUND) {
+            break;
+        }
+        if (st != MFX_ERR_NONE || descHdl == nullptr) {
+            continue;
+        }
+
+        const auto* idesc = static_cast<const mfxImplDescription*>(descHdl);
+
+        // Match this oneVPL implementation against the physical DXGI adapter.
+        bool matched = false;
+        mfxHDL devExtHdl = nullptr;
+        if (::MFXEnumImplementations(loader, idx, MFX_IMPLCAPS_DEVICE_ID_EXTENDED, &devExtHdl) ==
+                MFX_ERR_NONE &&
+            devExtHdl != nullptr) {
+            const auto* extDev = static_cast<const mfxExtendedDeviceId*>(devExtHdl);
+            if (extDev->LUIDValid != 0U) {
+                matched = (std::memcmp(extDev->DeviceLUID, targetLuid, sizeof(targetLuid)) == 0);
+            } else {
+                matched = (extDev->VendorID == kVendorIntel && extDev->DeviceID == adDesc.DeviceId);
+            }
+            (void)::MFXDispReleaseImplDescription(loader, devExtHdl);
+        } else if (idesc->VendorID == kVendorIntel) {
+            // Fallback match when runtime does not expose extended LUID descriptor
+            matched = true;
+        }
+
+        if (!matched) {
+            (void)::MFXDispReleaseImplDescription(loader, descHdl);
+            continue;
+        }
+
+        const auto& enc = idesc->Enc;
+        for (mfxU16 c = 0U; c < enc.NumCodecs; ++c) {
+            const auto& codec = enc.Codecs[c];
+            CodecCapabilities* target = nullptr;
+            if (codec.CodecID == MFX_CODEC_AVC) {
+                target = &profile.capabilities.h264;
+            } else if (codec.CodecID == MFX_CODEC_HEVC) {
+                target = &profile.capabilities.hevc;
+            } else if (codec.CodecID == MFX_CODEC_AV1) {
+                target = &profile.capabilities.av1;
+            }
+            if (target == nullptr) {
+                continue;
+            }
+
+            target->supported = true;
+            target->supportsBitExactLossless = false;
+            target->supportsReferenceInvalidation = false;
+            target->supportsIntraRefresh = true;
+            target->maxWidth = std::max(target->maxWidth, 3840U);
+            target->maxHeight = std::max(target->maxHeight, 2160U);
+            target->maxFps = 120U;
+
+            for (mfxU16 p = 0U; p < codec.NumProfiles; ++p) {
+                const auto& prof = codec.Profiles[p];
+                if (codec.CodecID == MFX_CODEC_HEVC) {
+                    if (prof.Profile == MFX_PROFILE_HEVC_MAIN10) {
+                        target->supports10Bit = true;
+                    }
+                    if (prof.Profile == MFX_PROFILE_HEVC_REXT) {
+                        // Confirm 4:4:4 input FourCC support below
+                        for (mfxU16 m = 0U; m < prof.NumMemTypes; ++m) {
+                            const auto& mem = prof.MemDesc[m];
+                            for (mfxU16 f = 0U; f < mem.NumColorFormats; ++f) {
+                                const mfxU32 fourcc = mem.ColorFormats[f];
+                                if (fourcc == MFX_FOURCC_AYUV || fourcc == MFX_FOURCC_Y410) {
+                                    target->supports444 = true;
+                                }
+                                if (fourcc == MFX_FOURCC_Y410 || fourcc == MFX_FOURCC_P010) {
+                                    target->supports10Bit = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (mfxU16 m = 0U; m < prof.NumMemTypes; ++m) {
+                    const auto& mem = prof.MemDesc[m];
+                    if (mem.Width.Max > target->maxWidth) {
+                        target->maxWidth = mem.Width.Max;
+                    }
+                    if (mem.Height.Max > target->maxHeight) {
+                        target->maxHeight = mem.Height.Max;
+                    }
+                    for (mfxU16 f = 0U; f < mem.NumColorFormats; ++f) {
+                        const mfxU32 fourcc = mem.ColorFormats[f];
+                        if (fourcc == MFX_FOURCC_P010 || fourcc == MFX_FOURCC_Y410 ||
+                            fourcc == MFX_FOURCC_A2RGB10) {
+                            if (codec.CodecID != MFX_CODEC_AVC) {
+                                target->supports10Bit = true;
+                            }
+                        }
+                        if (fourcc == MFX_FOURCC_RGB4 || fourcc == MFX_FOURCC_A2RGB10) {
+                            target->supportsDirectBgraInput = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        (void)::MFXDispReleaseImplDescription(loader, descHdl);
+        break;
+    }
+
     profile.capabilities.syncAggregatesFromCodecs();
-    profile.isHardwareAccelerated = true;
+    profile.isHardwareAccelerated = profile.capabilities.supportsH264 ||
+                                    profile.capabilities.supportsHevc ||
+                                    profile.capabilities.supportsAv1;
 }
 
 [[nodiscard]] int scoreAdapter(const AdapterEncoderProfile& p) noexcept {

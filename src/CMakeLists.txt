@@ -75,6 +75,7 @@ rp_add_module(
         Opus::opus
         ${FFMPEG_LIBRARIES}
     WIN32_LIBS
+        VPL::dispatcher
         d3d11
         dxgi
         dwmapi

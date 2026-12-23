@@ -7,6 +7,7 @@
   "dependencies": [
     "sdl3",
     "amd-amf",
+    "libvpl",
     {
       "name": "imgui",
       "features": [
