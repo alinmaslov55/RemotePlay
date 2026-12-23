@@ -195,7 +195,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `CAP-004` | Windows Graphics Capture (WGC) Fallback & Monitor/Window Picker | Host | Phase 3 | P2 | `CAP-001`, `FND-002` | `Done` |
 | `ENC-001` | Video Encoder Abstraction, Capability Registry & Fidelity Profiles | Host | Phase 1 | P0 | `FND-002`, `FND-004` | `Done` |
 | `ENC-002` | NVIDIA NVENC Zero-Copy Encoder (H.264/HEVC/AV1, 4:4:4 & Lossless) | Host | Phase 1 | P0 | `ENC-001`, `CAP-003` | `Done` |
-| `ENC-003` | AMD AMF Zero-Copy Hardware Encoder (H.264/HEVC/AV1, 10-bit) | Host | Phase 3 | P1 | `ENC-001`, `CAP-003` | `Not Started` |
+| `ENC-003` | AMD AMF Zero-Copy Hardware Encoder (H.264/HEVC/AV1, 10-bit) | Host | Phase 3 | P1 | `ENC-001`, `CAP-003` | `Done` |
 | `ENC-004` | Intel QuickSync / oneVPL Zero-Copy Hardware Encoder | Host | Phase 3 | P1 | `ENC-001`, `CAP-003` | `Not Started` |
 | `ENC-005` | Dynamic Rate Control, Intra-Refresh & Zero-Degradation Quality Guard | Host | Phase 3 | P0 | `ENC-001`, `ENC-002`, `NET-002` | `Not Started` |
 | `DEC-001` | Hardware Video Decoder Abstraction & D3D11VA/NVDEC Zero-Copy Decode | Guest | Phase 1 | P0 | `FND-002`, `FND-004`, `ENC-001` | `Done` |
@@ -502,7 +502,7 @@ flowchart TD
   - In `BitExactLossless` mode, decoded YUV 4:4:4 output matches encoder input **bit-for-bit (`PSNR = infinity`, `0` differing pixels)**.
 
 #### `ENC-003` — AMD AMF Zero-Copy Hardware Encoder (H.264 / HEVC / AV1, High-Fidelity & 10-bit)
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Host` | **Phase:** `Phase 3` | **Priority:** `P1`
 - **Dependencies:** `ENC-001`, `CAP-003`
 - **What Needs to Be Done:**

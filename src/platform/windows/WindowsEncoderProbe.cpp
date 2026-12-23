@@ -6,13 +6,25 @@
 #include <string>
 #include <vector>
 
+#ifdef _MSC_VER
+#pragma warning(push, 0)
+#endif
 // clang-format off
 #include <windows.h>
 #include <d3d11_4.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <ffnvcodec/nvEncodeAPI.h>
+#include <AMF/components/ComponentCaps.h>
+#include <AMF/components/VideoEncoderAV1.h>
+#include <AMF/components/VideoEncoderHEVC.h>
+#include <AMF/components/VideoEncoderVCE.h>
+#include <AMF/core/Context.h>
+#include <AMF/core/Factory.h>
 // clang-format on
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 namespace remoteplay::media {
 
@@ -235,7 +247,7 @@ void probeNvidiaNvencAdapter(IDXGIAdapter1* adapter, AdapterEncoderProfile& prof
     (void)fnList.nvEncDestroyEncoder(encoderSession);
 }
 
-/// Safely probes AMD VCN/AMF runtime presence and baseline hardware capabilities.
+/// Probes real AMD VCN/AMF hardware encoder capabilities on a specific physical AMD IDXGIAdapter1.
 void probeAmdAmfAdapter(IDXGIAdapter1* adapter, AdapterEncoderProfile& profile) noexcept {
     profile.vendor = EncoderVendor::AmdAmf;
 
@@ -244,7 +256,12 @@ void probeAmdAmfAdapter(IDXGIAdapter1* adapter, AdapterEncoderProfile& profile) 
         return;
     }
 
-    // Confirm D3D11 hardware video support on this AMD adapter.
+    const auto amfInit = amfLib.resolve<AMFInit_Fn>(AMF_INIT_FUNCTION_NAME);
+    if (amfInit == nullptr) {
+        return;
+    }
+
+    // Confirm D3D11 hardware video support on this exact AMD adapter.
     constexpr D3D_FEATURE_LEVEL kLevels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     ComPtr<ID3D11Device> d3dDevice;
     ComPtr<ID3D11DeviceContext> d3dContext;
@@ -254,39 +271,93 @@ void probeAmdAmfAdapter(IDXGIAdapter1* adapter, AdapterEncoderProfile& profile) 
         return;
     }
 
-    ComPtr<ID3D11VideoDevice> videoDev;
-    if (FAILED(d3dDevice.As(&videoDev))) {
+    amf::AMFFactory* factory = nullptr;
+    if (amfInit(AMF_FULL_VERSION, &factory) != AMF_OK || factory == nullptr) {
         return;
     }
 
-    // AMD VCN (RDNA 2/3/3.5+) with amfrt64.dll supports hardware H.264 & HEVC 10-bit;
-    // detailed per-codec AMF queries will be expanded directly in ENC-003.
-    profile.capabilities.h264 = {
-        .supported = true,
-        .supports444 = false,
-        .supports10Bit = false,
-        .supportsBitExactLossless = false,
-        .supportsDirectBgraInput = false,
-        .supportsReferenceInvalidation = false,
-        .supportsIntraRefresh = true,
-        .maxWidth = 4096,
-        .maxHeight = 2160,
-        .maxFps = 120,
+    amf::AMFContextPtr context;
+    if (factory->CreateContext(&context) != AMF_OK || !context) {
+        return;
+    }
+    if (context->InitDX11(d3dDevice.Get(), amf::AMF_DX11_1) != AMF_OK &&
+        context->InitDX11(d3dDevice.Get(), amf::AMF_DX11_0) != AMF_OK) {
+        context->Terminate();
+        return;
+    }
+
+    auto probeCodec = [&](const wchar_t* componentId, CodecCapabilities& outCaps) noexcept {
+        amf::AMFComponentPtr comp;
+        if (factory->CreateComponent(context, componentId, &comp) != AMF_OK || !comp) {
+            return;
+        }
+        amf::AMFCapsPtr caps;
+        if (comp->GetCaps(&caps) != AMF_OK || !caps) {
+            comp->Terminate();
+            return;
+        }
+        const amf::AMF_ACCELERATION_TYPE accel = caps->GetAccelerationType();
+        if (accel != amf::AMF_ACCEL_HARDWARE && accel != amf::AMF_ACCEL_GPU) {
+            comp->Terminate();
+            return;
+        }
+
+        outCaps.supported = true;
+        outCaps.supports444 = false; // AMD VCN hardware encoders are 4:2:0 output
+        outCaps.supportsBitExactLossless = false;
+        outCaps.supportsReferenceInvalidation = false;
+        outCaps.supportsIntraRefresh = true;
+        outCaps.maxWidth = 4096;
+        outCaps.maxHeight = 2160;
+        outCaps.maxFps = 120;
+
+        amf::AMFIOCapsPtr inCaps;
+        if (caps->GetInputCaps(&inCaps) == AMF_OK && inCaps) {
+            amf_int32 minW = 0;
+            amf_int32 maxW = 0;
+            amf_int32 minH = 0;
+            amf_int32 maxH = 0;
+            inCaps->GetWidthRange(&minW, &maxW);
+            inCaps->GetHeightRange(&minH, &maxH);
+            if (maxW > 0) {
+                outCaps.maxWidth = static_cast<std::uint32_t>(maxW);
+            }
+            if (maxH > 0) {
+                outCaps.maxHeight = static_cast<std::uint32_t>(maxH);
+            }
+            const amf_int32 fmtCount = inCaps->GetNumOfFormats();
+            for (amf_int32 i = 0; i < fmtCount; ++i) {
+                amf::AMF_SURFACE_FORMAT fmt = amf::AMF_SURFACE_UNKNOWN;
+                amf_bool native = false;
+                if (inCaps->GetFormatAt(i, &fmt, &native) == AMF_OK) {
+                    if (fmt == amf::AMF_SURFACE_P010 || fmt == amf::AMF_SURFACE_R10G10B10A2) {
+                        outCaps.supports10Bit = true;
+                    }
+                    if (fmt == amf::AMF_SURFACE_BGRA || fmt == amf::AMF_SURFACE_RGBA ||
+                        fmt == amf::AMF_SURFACE_R10G10B10A2) {
+                        outCaps.supportsDirectBgraInput = true;
+                    }
+                }
+            }
+        }
+
+        // H.264 VCN silicon is strictly 8-bit Main/High
+        if (std::wcscmp(componentId, AMFVideoEncoderVCE_AVC) == 0) {
+            outCaps.supports10Bit = false;
+        }
+        comp->Terminate();
     };
-    profile.capabilities.hevc = {
-        .supported = true,
-        .supports444 = false,
-        .supports10Bit = true,
-        .supportsBitExactLossless = false,
-        .supportsDirectBgraInput = false,
-        .supportsReferenceInvalidation = false,
-        .supportsIntraRefresh = true,
-        .maxWidth = 4096,
-        .maxHeight = 2160,
-        .maxFps = 120,
-    };
+
+    probeCodec(AMFVideoEncoderVCE_AVC, profile.capabilities.h264);
+    probeCodec(AMFVideoEncoder_HEVC, profile.capabilities.hevc);
+    probeCodec(AMFVideoEncoder_AV1, profile.capabilities.av1);
+
     profile.capabilities.syncAggregatesFromCodecs();
-    profile.isHardwareAccelerated = true;
+    profile.isHardwareAccelerated = profile.capabilities.supportsH264 ||
+                                    profile.capabilities.supportsHevc ||
+                                    profile.capabilities.supportsAv1;
+
+    context->Terminate();
 }
 
 /// Safely probes Intel QSV / oneVPL runtime availability.

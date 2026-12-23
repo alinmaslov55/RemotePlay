@@ -12,7 +12,7 @@ else()
         RP_TEST_SOURCES
         EXCLUDE
         REGEX
-            "(d3d11_renderer|dec002_color_hdr|dxgi_capture|gpu_csc|guest_viewport|hw_decoder|nvenc_encoder|phase1_5_hardening|ui_shell|wasapi_audio_capture|wasapi_audio_renderer)_test\\.cpp$"
+            "(amf_encoder|d3d11_renderer|dec002_color_hdr|dxgi_capture|gpu_csc|guest_viewport|hw_decoder|nvenc_encoder|phase1_5_hardening|ui_shell|wasapi_audio_capture|wasapi_audio_renderer|wgc_capture)_test\\.cpp$"
     )
 endif()
 
