@@ -132,6 +132,14 @@ public:
                                                         outDesc.DesktopCoordinates.left);
                 info.height = static_cast<std::uint32_t>(outDesc.DesktopCoordinates.bottom -
                                                          outDesc.DesktopCoordinates.top);
+                DEVMODEW dm{};
+                dm.dmSize = sizeof(dm);
+                if (::EnumDisplaySettingsExW(outDesc.DeviceName, ENUM_CURRENT_SETTINGS, &dm, 0U) !=
+                        FALSE &&
+                    dm.dmDisplayFrequency > 1U) {
+                    info.refreshRateNum = dm.dmDisplayFrequency * 1000U;
+                    info.refreshRateDen = 1000U;
+                }
                 info.isPrimary = (info.desktopLeft == 0 && info.desktopTop == 0);
                 info.colorSpace = extractOutputColorSpace(output.Get());
 
@@ -263,6 +271,10 @@ public:
 
     bool isInitialized() const noexcept override {
         return initialized_;
+    }
+
+    bool isDeviceRemoved() const noexcept override {
+        return !device_ || (device_->GetDeviceRemovedReason() != S_OK);
     }
 
     void shutdown() noexcept override {

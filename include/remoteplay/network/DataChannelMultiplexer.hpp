@@ -110,6 +110,8 @@ public:
     using DisconnectCallback = std::function<void(const protocol::DisconnectMessage&)>;
     using PermissionCallback = std::function<void(const protocol::PermissionUpdateMessage&)>;
     using CursorVisibilityCallback = std::function<void(const protocol::CursorVisibilityMessage&)>;
+    using CursorShapeCallback = std::function<void(const protocol::CursorShapeMessage&)>;
+    using CursorPositionCallback = std::function<void(const protocol::CursorPositionMessage&)>;
     using DeadPeerCallback = std::function<void(DeadPeerReason)>;
 
     struct Impl;
@@ -152,6 +154,8 @@ public:
     [[nodiscard]] core::Status sendPermissionUpdate(std::uint32_t permissionMask,
                                                     std::uint32_t epoch);
     [[nodiscard]] core::Status sendCursorVisibility(bool visible, std::uint32_t sequence);
+    [[nodiscard]] core::Status sendCursorShape(const protocol::CursorShapeMessage& shape);
+    [[nodiscard]] core::Status sendCursorPosition(const protocol::CursorPositionMessage& pos);
     [[nodiscard]] core::Status sendTelemetry(const protocol::TelemetryReportMessage& report);
 
     // Callbacks (safe to register before attach or at runtime)
@@ -164,6 +168,8 @@ public:
     void onDisconnectReceived(DisconnectCallback callback);
     void onPermissionUpdateReceived(PermissionCallback callback);
     void onCursorVisibilityReceived(CursorVisibilityCallback callback);
+    void onCursorShapeReceived(CursorShapeCallback callback);
+    void onCursorPositionReceived(CursorPositionCallback callback);
     /// Guaranteed exactly-once callback firing within <= 2.0 s on dead peer / disconnect so Host
     /// immediately calls IInputInjector::releaseAllRemoteInputs() and resets virtual gamepads.
     void onDeadPeer(DeadPeerCallback callback);

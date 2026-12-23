@@ -125,6 +125,10 @@ public:
     /// Updates automatic Relative/Absolute capture mode driven by Host cursor visibility.
     void setHostCursorVisible(bool visible) noexcept;
 
+    /// Applies a Host-captured normalized BGRA32 hardware cursor shape locally via SDL3
+    /// (zero-latency native OS cursor rendering in Absolute mode; deduplicated by shapeHash).
+    void setRemoteCursorShape(const core::CursorShapeData& shape) noexcept;
+
     /// Synchronizes Guest-side input capture & cursor grab with Host KBM grants.
     void setInputPermissions(bool keyboardAllowed, bool mouseAllowed) noexcept;
 

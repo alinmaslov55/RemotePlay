@@ -134,6 +134,8 @@ struct GuestStreamViewport::Impl {
     ActionCallback onAction{};
 
     SDL_Window* window{nullptr};
+    SDL_Cursor* remoteCursor{nullptr};
+    std::uint64_t activeRemoteCursorHash{0U};
     bool sdlVideoInit{false};
     core::NativeWindowHandle windowHandle{};
 
@@ -257,6 +259,12 @@ struct GuestStreamViewport::Impl {
     }
 
     void applyCursorLockState(bool locked, bool grabKeyboardToo = false) noexcept {
+        if (remoteCursor != nullptr) {
+            SDL_SetCursor(SDL_GetDefaultCursor());
+            SDL_DestroyCursor(remoteCursor);
+            remoteCursor = nullptr;
+            activeRemoteCursorHash = 0U;
+        }
         if (window != nullptr) {
             (void)SDL_SetWindowRelativeMouseMode(window, locked);
             (void)SDL_SetWindowMouseGrab(window, locked);
@@ -336,6 +344,12 @@ struct GuestStreamViewport::Impl {
             gpuContext->shutdown();
             gpuContext.reset();
         }
+        if (remoteCursor != nullptr) {
+            SDL_SetCursor(SDL_GetDefaultCursor());
+            SDL_DestroyCursor(remoteCursor);
+            remoteCursor = nullptr;
+            activeRemoteCursorHash = 0U;
+        }
         if (window != nullptr) {
             (void)SDL_SetWindowFullscreen(window, false);
             SDL_DestroyWindow(window);
@@ -373,6 +387,41 @@ void GuestStreamViewport::setHostCursorVisible(bool visible) noexcept {
     if (impl_->initialized) {
         impl_->inputPipeline.setHostCursorVisible(visible, core::nowUs());
     }
+}
+
+void GuestStreamViewport::setRemoteCursorShape(const core::CursorShapeData& shape) noexcept {
+    if (!impl_->initialized || impl_->window == nullptr || shape.width == 0U ||
+        shape.height == 0U || shape.shapeHash == 0U ||
+        shape.bgraPixels.size() !=
+            static_cast<std::size_t>(shape.width) * static_cast<std::size_t>(shape.height) * 4U) {
+        return;
+    }
+    if (shape.shapeHash == impl_->activeRemoteCursorHash) {
+        return;
+    }
+
+    SDL_Surface* surf = SDL_CreateSurfaceFrom(
+        static_cast<int>(shape.width), static_cast<int>(shape.height), SDL_PIXELFORMAT_BGRA32,
+        const_cast<void*>(static_cast<const void*>(shape.bgraPixels.data())),
+        static_cast<int>(shape.width * 4U));
+    if (surf == nullptr) {
+        return;
+    }
+
+    const int hotX = std::clamp<int>(shape.hotspotX, 0, static_cast<int>(shape.width - 1U));
+    const int hotY = std::clamp<int>(shape.hotspotY, 0, static_cast<int>(shape.height - 1U));
+    SDL_Cursor* nextCursor = SDL_CreateColorCursor(surf, hotX, hotY);
+    SDL_DestroySurface(surf);
+    if (nextCursor == nullptr) {
+        return;
+    }
+
+    (void)SDL_SetCursor(nextCursor);
+    if (impl_->remoteCursor != nullptr) {
+        SDL_DestroyCursor(impl_->remoteCursor);
+    }
+    impl_->remoteCursor = nextCursor;
+    impl_->activeRemoteCursorHash = shape.shapeHash;
 }
 
 void GuestStreamViewport::setInputPermissions(bool keyboardAllowed, bool mouseAllowed) noexcept {

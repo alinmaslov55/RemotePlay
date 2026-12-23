@@ -126,6 +126,9 @@ struct HostSessionConfig {
     std::uint32_t incomingApprovalTimeoutMs{30000U};
     bool gameFocusGuard{false};
     std::uint32_t targetGameProcessId{0U};
+    bool skipStaticFrames{true};
+    std::uint32_t vfrHeartbeatIntervalUs{0U};
+    std::uint32_t captureRecoveryTimeoutMs{180U};
 };
 
 struct HostSessionStats {
@@ -133,6 +136,9 @@ struct HostSessionStats {
     std::uint32_t reconfigureEpoch{0U};
     std::uint64_t framesCaptured{0U};
     std::uint64_t framesEncoded{0U};
+    std::uint64_t staticFramesSkipped{0U};
+    std::uint64_t captureRecoveries{0U};
+    double lastCaptureRecoveryMs{0.0};
     std::uint64_t encodedBytesTotal{0U};
     std::uint64_t audioFramesSent{0U};
     std::uint64_t videoFramesSuppressedByPermission{0U};

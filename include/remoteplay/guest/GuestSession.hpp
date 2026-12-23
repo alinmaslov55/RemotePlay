@@ -93,6 +93,7 @@ public:
     using ConfigCommittedCallback = std::function<void(const protocol::NegotiatedConfigCommit&)>;
     using NegotiationRejectedCallback = std::function<void(std::string_view explanation)>;
     using CursorVisibilityCallback = std::function<void(bool visible)>;
+    using CursorShapeCallback = std::function<void(const core::CursorShapeData& shape)>;
     using PermissionUpdatedCallback = std::function<void(core::PermissionFlags flags)>;
 
     GuestSession();
@@ -107,6 +108,7 @@ public:
     void setConfigCommittedCallback(ConfigCommittedCallback callback);
     void setNegotiationRejectedCallback(NegotiationRejectedCallback callback);
     void setCursorVisibilityCallback(CursorVisibilityCallback callback);
+    void setCursorShapeCallback(CursorShapeCallback callback);
     void setPermissionUpdatedCallback(PermissionUpdatedCallback callback);
 
     /// Discovers a LAN Host automatically via mDNS / UDP multicast (optionally filtering by

@@ -7,6 +7,7 @@
 #include "remoteplay/core/WaitableSignal.hpp"
 #include "remoteplay/media/AudioCodecFactory.hpp"
 #include "remoteplay/media/AudioRendererFactory.hpp"
+#include "remoteplay/media/CaptureMetadataUtils.hpp"
 #include "remoteplay/media/SessionFidelityNegotiator.hpp"
 #include "remoteplay/media/VideoDecoderFactory.hpp"
 #include "remoteplay/media/VideoRendererFactory.hpp"
@@ -78,6 +79,7 @@ struct GuestSession::Impl {
     ConfigCommittedCallback onCommittedCb{};
     NegotiationRejectedCallback onRejectedCb{};
     CursorVisibilityCallback onCursorVisibilityCb{};
+    CursorShapeCallback onCursorShapeCb{};
     PermissionUpdatedCallback onPermissionUpdatedCb{};
     std::atomic<std::uint32_t> grantedPermissionsMask_{
         core::PermissionFlags::spectatorOnly().raw()};
@@ -772,6 +774,41 @@ struct GuestSession::Impl {
                 cb(msg.visible);
             }
         });
+        dataMux.onCursorShapeReceived([this](const protocol::CursorShapeMessage& msg) {
+            CursorShapeCallback cb;
+            {
+                std::lock_guard<std::mutex> lock(cbMutex);
+                cb = onCursorShapeCb;
+            }
+            if (!cb) {
+                return;
+            }
+            const std::size_t pixelCount =
+                static_cast<std::size_t>(msg.width) * static_cast<std::size_t>(msg.height);
+            if (pixelCount == 0U ||
+                pixelCount > (media::kMaxCursorDimension * media::kMaxCursorDimension)) {
+                return;
+            }
+            core::CursorShapeData shape{};
+            shape.width = msg.width;
+            shape.height = msg.height;
+            shape.hotspotX = msg.hotspotX;
+            shape.hotspotY = msg.hotspotY;
+            shape.type = static_cast<core::CursorShapeType>(msg.shapeType);
+            shape.shapeHash = msg.shapeHash;
+            shape.bgraPixels.resize(pixelCount * 4U);
+
+            bool ok = false;
+            if (msg.encoding == protocol::CursorShapeEncoding::RleBgra) {
+                ok = media::rleDecodeCursorBgra(msg.payload, pixelCount, shape.bgraPixels);
+            } else if (msg.payload.size() == shape.bgraPixels.size()) {
+                std::memcpy(shape.bgraPixels.data(), msg.payload.data(), shape.bgraPixels.size());
+                ok = true;
+            }
+            if (ok) {
+                cb(shape);
+            }
+        });
         dataMux.onPermissionUpdateReceived([this](const protocol::PermissionUpdateMessage& msg) {
             PermissionUpdatedCallback cb;
             core::PermissionFlags nextFlags(msg.permissionMask);
@@ -962,6 +999,11 @@ void GuestSession::setNegotiationRejectedCallback(NegotiationRejectedCallback ca
 void GuestSession::setCursorVisibilityCallback(CursorVisibilityCallback callback) {
     std::lock_guard<std::mutex> lock(impl_->cbMutex);
     impl_->onCursorVisibilityCb = std::move(callback);
+}
+
+void GuestSession::setCursorShapeCallback(CursorShapeCallback callback) {
+    std::lock_guard<std::mutex> lock(impl_->cbMutex);
+    impl_->onCursorShapeCb = std::move(callback);
 }
 
 void GuestSession::setPermissionUpdatedCallback(PermissionUpdatedCallback callback) {

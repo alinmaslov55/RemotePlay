@@ -114,6 +114,8 @@ enum class ControlMessageType : std::uint8_t {
     SessionCommand = 5,
     InputResetRequest = 6,
     CursorVisibility = 7,
+    CursorShape = 8,
+    CursorPosition = 9,
 };
 
 struct HeartbeatPingMessage {
@@ -142,6 +144,30 @@ struct CursorVisibilityMessage {
     std::uint32_t sequence{0};
 };
 
+enum class CursorShapeEncoding : std::uint8_t {
+    RawBgra = 0,
+    RleBgra = 1,
+};
+
+struct CursorShapeMessage {
+    std::uint64_t shapeHash{0};
+    std::uint16_t width{0};
+    std::uint16_t height{0};
+    std::int16_t hotspotX{0};
+    std::int16_t hotspotY{0};
+    std::uint8_t shapeType{0};
+    CursorShapeEncoding encoding{CursorShapeEncoding::RleBgra};
+    std::uint32_t sequence{0};
+    std::span<const std::byte> payload{};
+};
+
+struct CursorPositionMessage {
+    std::int32_t x{0};
+    std::int32_t y{0};
+    bool visible{true};
+    std::uint32_t sequence{0};
+};
+
 /// Fixed 48-byte binary telemetry report carried over `telemetry` (unordered, unreliable).
 struct TelemetryReportMessage {
     std::int64_t timestampUs{0};
@@ -162,6 +188,9 @@ inline constexpr std::size_t kHeartbeatPongBytes = kControlHeaderBytes + 20U;
 inline constexpr std::size_t kDisconnectMessageBytes = kControlHeaderBytes + 10U;
 inline constexpr std::size_t kPermissionUpdateBytes = kControlHeaderBytes + 8U;
 inline constexpr std::size_t kCursorVisibilityBytes = kControlHeaderBytes + 8U;
+inline constexpr std::size_t kCursorShapeHeaderBytes = 28U;
+inline constexpr std::size_t kMaxCursorShapePayloadBytes = 16300U;
+inline constexpr std::size_t kCursorPositionBytes = kControlHeaderBytes + 16U;
 inline constexpr std::size_t kTelemetryReportBytes = 48U;
 
 [[nodiscard]] inline bool writeControlHeader(std::span<std::byte> out, ControlMessageType type,
@@ -191,7 +220,7 @@ inline constexpr std::size_t kTelemetryReportBytes = 48U;
     }
     const auto rawType = static_cast<std::uint8_t>(in[3]);
     if (rawType < static_cast<std::uint8_t>(ControlMessageType::HeartbeatPing) ||
-        rawType > static_cast<std::uint8_t>(ControlMessageType::CursorVisibility)) {
+        rawType > static_cast<std::uint8_t>(ControlMessageType::CursorPosition)) {
         return false;
     }
     const std::uint16_t len = readLe16(in.data() + 6U);
@@ -330,6 +359,100 @@ inline constexpr std::size_t kTelemetryReportBytes = 48U;
     const std::byte* p = in.data() + kControlHeaderBytes;
     out.visible = (p[0] != std::byte{0});
     out.sequence = readLe32(p + 4U);
+    return true;
+}
+
+[[nodiscard]] inline std::size_t serializeCursorShape(std::span<std::byte> out,
+                                                      const CursorShapeMessage& msg) noexcept {
+    if (msg.width == 0U || msg.height == 0U || msg.width > 256U || msg.height > 256U ||
+        msg.payload.empty() || msg.payload.size() > kMaxCursorShapePayloadBytes) {
+        return 0U;
+    }
+    const std::size_t bodyBytes = kCursorShapeHeaderBytes + msg.payload.size();
+    const std::size_t totalBytes = kControlHeaderBytes + bodyBytes;
+    if (out.size() < totalBytes || bodyBytes > 65535U) {
+        return 0U;
+    }
+    if (!writeControlHeader(out, ControlMessageType::CursorShape, 0U,
+                            static_cast<std::uint16_t>(bodyBytes))) {
+        return 0U;
+    }
+    std::byte* p = out.data() + kControlHeaderBytes;
+    writeLe64(p + 0U, msg.shapeHash);
+    writeLe16(p + 8U, msg.width);
+    writeLe16(p + 10U, msg.height);
+    writeLe16(p + 12U, static_cast<std::uint16_t>(msg.hotspotX));
+    writeLe16(p + 14U, static_cast<std::uint16_t>(msg.hotspotY));
+    p[16] = static_cast<std::byte>(msg.shapeType);
+    p[17] = static_cast<std::byte>(msg.encoding);
+    p[18] = std::byte{0};
+    p[19] = std::byte{0};
+    writeLe32(p + 20U, static_cast<std::uint32_t>(msg.payload.size()));
+    writeLe32(p + 24U, msg.sequence);
+    std::memcpy(p + kCursorShapeHeaderBytes, msg.payload.data(), msg.payload.size());
+    return totalBytes;
+}
+
+[[nodiscard]] inline bool parseCursorShape(std::span<const std::byte> in,
+                                           CursorShapeMessage& out) noexcept {
+    ControlMessageType type{};
+    std::uint16_t len = 0U;
+    if (!peekControlMessageType(in, type, len) || type != ControlMessageType::CursorShape ||
+        len < kCursorShapeHeaderBytes) {
+        return false;
+    }
+    const std::byte* p = in.data() + kControlHeaderBytes;
+    out.shapeHash = readLe64(p + 0U);
+    out.width = readLe16(p + 8U);
+    out.height = readLe16(p + 10U);
+    out.hotspotX = static_cast<std::int16_t>(readLe16(p + 12U));
+    out.hotspotY = static_cast<std::int16_t>(readLe16(p + 14U));
+    out.shapeType = static_cast<std::uint8_t>(p[16]);
+    const auto encRaw = static_cast<std::uint8_t>(p[17]);
+    if (encRaw > static_cast<std::uint8_t>(CursorShapeEncoding::RleBgra)) {
+        return false;
+    }
+    out.encoding = static_cast<CursorShapeEncoding>(encRaw);
+    const std::uint32_t payloadLen = readLe32(p + 20U);
+    out.sequence = readLe32(p + 24U);
+    if (out.width == 0U || out.height == 0U || out.width > 256U || out.height > 256U ||
+        payloadLen == 0U || payloadLen > kMaxCursorShapePayloadBytes ||
+        static_cast<std::size_t>(len) < kCursorShapeHeaderBytes + payloadLen) {
+        return false;
+    }
+    out.payload = std::span<const std::byte>(p + kCursorShapeHeaderBytes, payloadLen);
+    return true;
+}
+
+[[nodiscard]] inline bool serializeCursorPosition(std::span<std::byte> out,
+                                                  const CursorPositionMessage& msg) noexcept {
+    if (!writeControlHeader(out, ControlMessageType::CursorPosition, 0U, 16U)) {
+        return false;
+    }
+    std::byte* p = out.data() + kControlHeaderBytes;
+    writeLe32(p + 0U, static_cast<std::uint32_t>(msg.x));
+    writeLe32(p + 4U, static_cast<std::uint32_t>(msg.y));
+    p[8] = msg.visible ? std::byte{1} : std::byte{0};
+    p[9] = std::byte{0};
+    p[10] = std::byte{0};
+    p[11] = std::byte{0};
+    writeLe32(p + 12U, msg.sequence);
+    return true;
+}
+
+[[nodiscard]] inline bool parseCursorPosition(std::span<const std::byte> in,
+                                              CursorPositionMessage& out) noexcept {
+    ControlMessageType type{};
+    std::uint16_t len = 0U;
+    if (!peekControlMessageType(in, type, len) || type != ControlMessageType::CursorPosition ||
+        len < 16U) {
+        return false;
+    }
+    const std::byte* p = in.data() + kControlHeaderBytes;
+    out.x = static_cast<std::int32_t>(readLe32(p + 0U));
+    out.y = static_cast<std::int32_t>(readLe32(p + 4U));
+    out.visible = (p[8] != std::byte{0});
+    out.sequence = readLe32(p + 12U);
     return true;
 }
 

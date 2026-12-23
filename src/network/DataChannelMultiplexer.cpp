@@ -163,6 +163,8 @@ struct DataChannelMultiplexer::Impl {
     DisconnectCallback onDisconnectCb{};
     PermissionCallback onPermissionCb{};
     CursorVisibilityCallback onCursorVisibilityCb{};
+    CursorShapeCallback onCursorShapeCb{};
+    CursorPositionCallback onCursorPositionCb{};
     DeadPeerCallback onDeadPeerCb{};
 
     std::jthread monitorThread{};
@@ -454,6 +456,32 @@ struct DataChannelMultiplexer::Impl {
                         }
                         if (cb) {
                             cb(cur);
+                        }
+                        return;
+                    }
+                } else if (msgType == protocol::ControlMessageType::CursorShape) {
+                    protocol::CursorShapeMessage shape{};
+                    if (protocol::parseCursorShape(payload, shape)) {
+                        CursorShapeCallback cb;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            cb = onCursorShapeCb;
+                        }
+                        if (cb) {
+                            cb(shape);
+                        }
+                        return;
+                    }
+                } else if (msgType == protocol::ControlMessageType::CursorPosition) {
+                    protocol::CursorPositionMessage pos{};
+                    if (protocol::parseCursorPosition(payload, pos)) {
+                        CursorPositionCallback cb;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            cb = onCursorPositionCb;
+                        }
+                        if (cb) {
+                            cb(pos);
                         }
                         return;
                     }
@@ -856,6 +884,29 @@ core::Status DataChannelMultiplexer::sendCursorVisibility(bool visible, std::uin
     return send(protocol::DataChannelKind::Control, buf);
 }
 
+core::Status DataChannelMultiplexer::sendCursorShape(const protocol::CursorShapeMessage& shape) {
+    constexpr std::size_t kMaxBuf = protocol::kControlHeaderBytes +
+                                    protocol::kCursorShapeHeaderBytes +
+                                    protocol::kMaxCursorShapePayloadBytes;
+    std::vector<std::byte> buf(kMaxBuf);
+    const std::size_t n = protocol::serializeCursorShape(buf, shape);
+    if (n == 0U) {
+        return core::makeError(core::ErrorCode::InvalidArgument,
+                               "Failed to serialize CursorShapeMessage");
+    }
+    return send(protocol::DataChannelKind::Control, std::span<const std::byte>(buf.data(), n));
+}
+
+core::Status
+DataChannelMultiplexer::sendCursorPosition(const protocol::CursorPositionMessage& pos) {
+    std::array<std::byte, protocol::kCursorPositionBytes> buf{};
+    if (!protocol::serializeCursorPosition(buf, pos)) {
+        return core::makeError(core::ErrorCode::InternalError,
+                               "Failed to serialize CursorPositionMessage");
+    }
+    return send(protocol::DataChannelKind::Control, buf);
+}
+
 core::Status DataChannelMultiplexer::sendTelemetry(const protocol::TelemetryReportMessage& report) {
     std::array<std::byte, protocol::kTelemetryReportBytes> buf{};
     if (!protocol::serializeTelemetryReport(buf, report)) {
@@ -908,6 +959,16 @@ void DataChannelMultiplexer::onPermissionUpdateReceived(PermissionCallback callb
 void DataChannelMultiplexer::onCursorVisibilityReceived(CursorVisibilityCallback callback) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->onCursorVisibilityCb = std::move(callback);
+}
+
+void DataChannelMultiplexer::onCursorShapeReceived(CursorShapeCallback callback) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->onCursorShapeCb = std::move(callback);
+}
+
+void DataChannelMultiplexer::onCursorPositionReceived(CursorPositionCallback callback) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->onCursorPositionCb = std::move(callback);
 }
 
 void DataChannelMultiplexer::onDeadPeer(DeadPeerCallback callback) {

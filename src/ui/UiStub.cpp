@@ -130,6 +130,7 @@ struct LiveUiCoordinator {
     std::mutex sessionCbMutex{};
     std::optional<std::string> pendingCodecSummary{};
     std::optional<std::string> pendingRejectBanner{};
+    std::optional<core::CursorShapeData> pendingCursorShape{};
     std::mutex killAlertMutex{};
     std::optional<std::pair<std::string, bool>> pendingKillAlert{};
     std::shared_ptr<PendingApprovalSync> approvalSync{std::make_shared<PendingApprovalSync>()};
@@ -566,6 +567,10 @@ struct LiveUiCoordinator {
             sess->setCursorVisibilityCallback([this](bool visible) {
                 latestHostCursorVisible.store(visible, std::memory_order_release);
                 pendingHostCursorVisibilityUpdate.store(true, std::memory_order_release);
+            });
+            sess->setCursorShapeCallback([this](const core::CursorShapeData& shape) {
+                std::lock_guard<std::mutex> lock(sessionCbMutex);
+                pendingCursorShape = shape;
             });
             sess->setPermissionUpdatedCallback([this](core::PermissionFlags flags) {
                 latestGuestPermissionsMask.store(flags.raw(), std::memory_order_release);
@@ -1105,6 +1110,19 @@ struct LiveUiCoordinator {
             if (pendingHostCursorVisibilityUpdate.exchange(false, std::memory_order_acq_rel)) {
                 viewport->setHostCursorVisible(
                     latestHostCursorVisible.load(std::memory_order_acquire));
+            }
+            {
+                std::optional<core::CursorShapeData> nextShape;
+                {
+                    std::lock_guard<std::mutex> lock(sessionCbMutex);
+                    if (pendingCursorShape.has_value()) {
+                        nextShape = std::move(pendingCursorShape);
+                        pendingCursorShape.reset();
+                    }
+                }
+                if (nextShape.has_value()) {
+                    viewport->setRemoteCursorShape(*nextShape);
+                }
             }
             if (pendingGuestPermissionUpdate.exchange(false, std::memory_order_acq_rel)) {
                 const core::PermissionFlags gFlags(

@@ -10,6 +10,7 @@
 #include "remoteplay/input/InputStateSync.hpp"
 #include "remoteplay/media/AudioCaptureFactory.hpp"
 #include "remoteplay/media/AudioCodecFactory.hpp"
+#include "remoteplay/media/CaptureMetadataUtils.hpp"
 #include "remoteplay/media/EncoderCapabilityRegistry.hpp"
 #include "remoteplay/media/VideoCaptureFactory.hpp"
 #include "remoteplay/media/VideoEncoderFactory.hpp"
@@ -77,6 +78,7 @@ struct HostSession::Impl {
         UserReconfigure = 3,
         DeadPeer = 4,
         GuestRevoked = 5,
+        CaptureDisplayChanged = 6,
     };
 
     struct ControlEvent {
@@ -84,6 +86,7 @@ struct HostSession::Impl {
         std::vector<std::byte> bytes{};
         core::QualityPolicy newPolicy{};
         std::optional<media::DisplayOutputInfo> newDisplay{};
+        bool deviceRemoved{false};
         network::DeadPeerReason deadReason{network::DeadPeerReason::None};
         core::DeviceId revokedDeviceId{};
     };
@@ -145,12 +148,18 @@ struct HostSession::Impl {
     std::atomic<std::uint64_t> audioFramesMutedByPermission{0U};
     std::atomic<std::uint64_t> inputPacketsDroppedByPermission{0U};
 
-    // Input reconciliation & cursor visibility telemetry
+    // Input reconciliation & cursor visibility / shape telemetry
     std::mutex inputMutex{};
     input::HostInputStateReconciler inputReconciler{};
     bool hasSentCursorVisibility{false};
     bool lastCursorVisible{true};
     std::uint32_t cursorVisibilitySeq{0U};
+    std::uint64_t lastSentCursorShapeHash{0U};
+    std::uint32_t cursorShapeSeq{0U};
+    std::array<std::byte, protocol::kMaxCursorShapePayloadBytes> cursorRleScratch_{};
+    std::atomic<bool> captureDisplayReconfigurePending{false};
+    std::atomic<std::uint64_t> captureRecoveries{0U};
+    std::atomic<std::int64_t> lastCaptureRecoveryUs{0};
 
     void handleIncomingInputBytes(std::span<const std::byte> bytes) {
         if (!streamingActive.load(std::memory_order_acquire)) {
@@ -365,6 +374,9 @@ struct HostSession::Impl {
             capCfg.captureCursorMetadata = true;
             capCfg.excludeSelfWindows = true;
             capCfg.useInternalTextureRing = true;
+            capCfg.skipStaticFrames = config.skipStaticFrames;
+            capCfg.vfrHeartbeatIntervalUs = config.vfrHeartbeatIntervalUs;
+            capCfg.recoveryTimeoutMs = config.captureRecoveryTimeoutMs;
             if (auto st = deps.videoCapture->initialize(gpuDev, capCfg); !st.has_value()) {
                 return st;
             }
@@ -498,6 +510,8 @@ struct HostSession::Impl {
         }
         hasSentCursorVisibility = false;
         lastCursorVisible = true;
+        lastSentCursorShapeHash = 0U;
+        captureDisplayReconfigurePending.store(false, std::memory_order_release);
         streamingActive.store(true, std::memory_order_release);
 
         if (deps.permissionManager && dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
@@ -549,38 +563,183 @@ struct HostSession::Impl {
         }
     }
 
+    void publishCursorUpdatesIfChanged() noexcept {
+        if (!deps.videoCapture || !dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
+            return;
+        }
+
+        const auto cursor = deps.videoCapture->latestCursor();
+        if (!hasSentCursorVisibility || cursor.visible != lastCursorVisible) {
+            hasSentCursorVisibility = true;
+            lastCursorVisible = cursor.visible;
+            (void)dataMux.sendCursorVisibility(cursor.visible, ++cursorVisibilitySeq);
+        }
+
+        const auto shapeOpt = deps.videoCapture->latestCursorShape();
+        if (shapeOpt.has_value() && shapeOpt->shapeHash != 0U &&
+            shapeOpt->shapeHash != lastSentCursorShapeHash && shapeOpt->width > 0U &&
+            shapeOpt->height > 0U && !shapeOpt->bgraPixels.empty()) {
+            protocol::CursorShapeMessage msg{};
+            msg.shapeHash = shapeOpt->shapeHash;
+            msg.width = static_cast<std::uint16_t>(shapeOpt->width);
+            msg.height = static_cast<std::uint16_t>(shapeOpt->height);
+            msg.hotspotX = static_cast<std::int16_t>(shapeOpt->hotspotX);
+            msg.hotspotY = static_cast<std::int16_t>(shapeOpt->hotspotY);
+            msg.shapeType = static_cast<std::uint8_t>(shapeOpt->type);
+            msg.sequence = ++cursorShapeSeq;
+
+            const std::size_t rleBytes =
+                media::rleEncodeCursorBgra(shapeOpt->bgraPixels, cursorRleScratch_);
+            if (rleBytes > 0U && rleBytes <= protocol::kMaxCursorShapePayloadBytes &&
+                rleBytes < shapeOpt->bgraPixels.size()) {
+                msg.encoding = protocol::CursorShapeEncoding::RleBgra;
+                msg.payload = std::span<const std::byte>(cursorRleScratch_.data(), rleBytes);
+            } else if (shapeOpt->bgraPixels.size() <= protocol::kMaxCursorShapePayloadBytes) {
+                msg.encoding = protocol::CursorShapeEncoding::RawBgra;
+                msg.payload = shapeOpt->bgraPixels;
+            }
+
+            if (!msg.payload.empty()) {
+                if (dataMux.sendCursorShape(msg).has_value()) {
+                    lastSentCursorShapeHash = shapeOpt->shapeHash;
+                }
+            }
+        }
+    }
+
+    void triggerDisplayModeReconfigure(std::optional<media::DisplayOutputInfo> updatedDisplay,
+                                       bool deviceRemoved) {
+        bool expected = false;
+        if (!captureDisplayReconfigurePending.compare_exchange_strong(expected, true,
+                                                                      std::memory_order_acq_rel)) {
+            return;
+        }
+        ControlEvent ev{};
+        ev.kind = EventKind::CaptureDisplayChanged;
+        ev.newDisplay = std::move(updatedDisplay);
+        ev.deviceRemoved = deviceRemoved;
+        enqueueEvent(std::move(ev));
+    }
+
     void captureLoop(std::stop_token st) {
+        std::uint32_t expectedW = 0U;
+        std::uint32_t expectedH = 0U;
+        bool expectedHdr = false;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            expectedW = activeDisplay.width;
+            expectedH = activeDisplay.height;
+            expectedHdr = activeDisplay.colorSpace.hdr.enabled;
+        }
+
         while (!st.stop_requested() && streamingActive.load(std::memory_order_acquire)) {
-            auto frameRes = deps.videoCapture->acquireFrame(10000U);
+            // Event-driven kernel wait (50 ms idle cap): sleeps at 0% CPU on static desktop and
+            // wakes instantaneously on 60/120/144/240 Hz & VRR DWM present notifications.
+            auto frameRes = deps.videoCapture->acquireFrame(50000U);
             if (!frameRes.has_value()) {
+                if (frameRes.error().code == core::ErrorCode::CaptureAccessLost) {
+                    auto recRes = deps.videoCapture->recover(config.captureRecoveryTimeoutMs);
+                    if (recRes.has_value()) {
+                        captureRecoveries.fetch_add(1U, std::memory_order_relaxed);
+                        lastCaptureRecoveryUs.store(
+                            static_cast<std::int64_t>(recRes->recoveryMs * 1000.0),
+                            std::memory_order_relaxed);
+
+                        if (recRes->deviceRemoved) {
+                            RP_LOG_WARN(core::LogCategory::Capture,
+                                        "Host GPU TDR detected — rebuilding capture/encode "
+                                        "pipeline without dropping session");
+                            triggerDisplayModeReconfigure(std::nullopt, true);
+                            return;
+                        }
+                        if (recRes->recovered && recRes->displayModeChanged) {
+                            media::DisplayOutputInfo updatedDisp{};
+                            {
+                                std::lock_guard<std::mutex> lock(stateMutex);
+                                updatedDisp = activeDisplay;
+                            }
+                            if (recRes->width > 0U && recRes->height > 0U) {
+                                updatedDisp.width = recRes->width;
+                                updatedDisp.height = recRes->height;
+                            }
+                            if (recRes->refreshRateNum > 0U && recRes->refreshRateDen > 0U) {
+                                updatedDisp.refreshRateNum = recRes->refreshRateNum;
+                                updatedDisp.refreshRateDen = recRes->refreshRateDen;
+                            }
+                            updatedDisp.colorSpace = recRes->colorSpace;
+                            RP_LOG_INFO(core::LogCategory::Capture,
+                                        "Display mode changed during capture recovery ({}x{}, "
+                                        "hdr={}) — triggering seamless mid-session reconfigure",
+                                        updatedDisp.width, updatedDisp.height,
+                                        updatedDisp.colorSpace.hdr.enabled);
+                            triggerDisplayModeReconfigure(updatedDisp, false);
+                            return;
+                        }
+                        if (recRes->recovered) {
+                            // Tier-A fast in-place recovery (Alt-Tab / FSE / UAC): force IDR and
+                            // resume immediately without stopping workers or renegotiating.
+                            forceIdrRequested.store(true, std::memory_order_release);
+                            if (deps.videoEncoder) {
+                                deps.videoEncoder->requestIdr();
+                            }
+                            continue;
+                        }
+                    } else if (recRes.error().code == core::ErrorCode::Unsupported) {
+                        RP_LOG_WARN(core::LogCategory::Capture, "Host capture access lost: {}",
+                                    frameRes.error().message);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        continue;
+                    }
+                    // Still transitioning (e.g., UAC secure desktop active): stay connected and
+                    // retry promptly until desktop returns.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    continue;
+                }
+
                 RP_LOG_WARN(core::LogCategory::Capture, "Host capture error: {}",
                             frameRes.error().message);
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
             }
+
+            // Always publish hardware cursor visibility & shape updates even on cursor-only
+            // updates or static desktop skips (zero video-frame delay for local Guest cursor).
+            publishCursorUpdatesIfChanged();
+
             if (!frameRes->has_value()) {
                 continue;
             }
 
-            const auto cursor = deps.videoCapture->latestCursor();
+            const auto& frame = **frameRes;
+            if (expectedW > 0U && expectedH > 0U &&
+                ((frame.surface.width > 0U && frame.surface.width != expectedW) ||
+                 (frame.surface.height > 0U && frame.surface.height != expectedH) ||
+                 frame.colorSpace.hdr.enabled != expectedHdr)) {
+                deps.videoCapture->releaseFrame();
+                media::DisplayOutputInfo updatedDisp{};
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    updatedDisp = activeDisplay;
+                }
+                if (frame.surface.width > 0U && frame.surface.height > 0U) {
+                    updatedDisp.width = frame.surface.width;
+                    updatedDisp.height = frame.surface.height;
+                }
+                updatedDisp.colorSpace = frame.colorSpace;
+                triggerDisplayModeReconfigure(updatedDisp, false);
+                return;
+            }
+
             const bool viewAllowed = !deps.permissionManager ||
                                      deps.permissionManager->has(core::Permission::ViewScreen);
             if (viewAllowed) {
-                (void)captureMailbox.publish(**frameRes);
+                (void)captureMailbox.publish(frame);
                 deps.videoCapture->releaseFrame();
                 framesCaptured.fetch_add(1U, std::memory_order_relaxed);
                 captureSignal.notifyOne();
             } else {
                 deps.videoCapture->releaseFrame();
                 videoFramesSuppressedByPermission.fetch_add(1U, std::memory_order_relaxed);
-            }
-
-            if (!hasSentCursorVisibility || cursor.visible != lastCursorVisible) {
-                hasSentCursorVisibility = true;
-                lastCursorVisible = cursor.visible;
-                if (dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
-                    (void)dataMux.sendCursorVisibility(cursor.visible, ++cursorVisibilitySeq);
-                }
             }
         }
     }
@@ -884,6 +1043,57 @@ struct HostSession::Impl {
                 (void)stateMachine.transitionTo(protocol::SessionState::Negotiating,
                                                 "Host initiated mid-session reconfigure");
                 runNegotiationWithGuestCaps(*lastGuestCaps);
+            }
+            break;
+        }
+        case EventKind::CaptureDisplayChanged: {
+            const auto cur = stateMachine.currentState();
+            if (cur != protocol::SessionState::Streaming) {
+                captureDisplayReconfigurePending.store(false, std::memory_order_release);
+                break;
+            }
+
+            stopStreamingWorkers();
+            captureDisplayReconfigurePending.store(false, std::memory_order_release);
+
+            if (ev.deviceRemoved) {
+                if (deps.videoCapture) {
+                    deps.videoCapture->shutdown();
+                    captureInitialized = false;
+                }
+                if (deps.colorProcessor) {
+                    deps.colorProcessor->shutdown();
+                    cscInitialized = false;
+                }
+                if (deps.videoEncoder) {
+                    deps.videoEncoder->shutdown();
+                    encoderInitialized = false;
+                }
+                if (deps.gpuContext) {
+                    if (auto gpuSt = deps.gpuContext->initializeForMonitor(config.monitorIndex);
+                        gpuSt.has_value()) {
+                        std::lock_guard<std::mutex> lock(stateMutex);
+                        activeDisplay = deps.gpuContext->activeDisplay();
+                    } else {
+                        RP_LOG_ERROR(core::LogCategory::Capture,
+                                     "GPU TDR device rebuild failed: {}", gpuSt.error().message);
+                    }
+                }
+            }
+
+            if (ev.newDisplay.has_value()) {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                activeDisplay = *ev.newDisplay;
+            }
+
+            if (lastGuestCaps.has_value()) {
+                (void)stateMachine.transitionTo(protocol::SessionState::Negotiating,
+                                                ev.deviceRemoved
+                                                    ? "GPU TDR recovery reconfigure"
+                                                    : "Host display mode / HDR changed");
+                runNegotiationWithGuestCaps(*lastGuestCaps);
+            } else {
+                startStreamingWorkers();
             }
             break;
         }
@@ -1676,6 +1886,22 @@ HostSessionStats HostSession::stats() const {
     s.reconfigureEpoch = impl_->reconfigureEpoch;
     s.framesCaptured = impl_->framesCaptured.load(std::memory_order_relaxed);
     s.framesEncoded = impl_->framesEncoded.load(std::memory_order_relaxed);
+    if (impl_->deps.videoCapture) {
+        const auto capStats = impl_->deps.videoCapture->stats();
+        s.staticFramesSkipped = capStats.staticFramesSkipped;
+        s.captureRecoveries = std::max(capStats.recoveryCount,
+                                       impl_->captureRecoveries.load(std::memory_order_relaxed));
+        s.lastCaptureRecoveryMs = (capStats.lastRecoveryMs > 0.0)
+                                      ? capStats.lastRecoveryMs
+                                      : static_cast<double>(impl_->lastCaptureRecoveryUs.load(
+                                            std::memory_order_relaxed)) /
+                                            1000.0;
+    } else {
+        s.captureRecoveries = impl_->captureRecoveries.load(std::memory_order_relaxed);
+        s.lastCaptureRecoveryMs =
+            static_cast<double>(impl_->lastCaptureRecoveryUs.load(std::memory_order_relaxed)) /
+            1000.0;
+    }
     s.encodedBytesTotal = impl_->encodedBytesTotal.load(std::memory_order_relaxed);
     s.audioFramesSent = impl_->audioFramesSent.load(std::memory_order_relaxed);
     s.videoFramesSuppressedByPermission =

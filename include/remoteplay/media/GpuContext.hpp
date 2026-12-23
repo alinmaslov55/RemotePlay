@@ -21,6 +21,8 @@ struct DisplayOutputInfo {
     std::uint32_t adapterVendorId{0};
     std::uint32_t width{0};
     std::uint32_t height{0};
+    std::uint32_t refreshRateNum{60000};
+    std::uint32_t refreshRateDen{1000};
     std::int32_t desktopLeft{0};
     std::int32_t desktopTop{0};
     core::ColorSpaceInfo colorSpace{core::ColorSpaceInfo::sdrBt709Full444()};
@@ -61,6 +63,9 @@ public:
     [[nodiscard]] virtual core::NativeGpuDeviceHandle nativeDevice() const noexcept = 0;
     [[nodiscard]] virtual const DisplayOutputInfo& activeDisplay() const noexcept = 0;
     [[nodiscard]] virtual bool isInitialized() const noexcept = 0;
+    [[nodiscard]] virtual bool isDeviceRemoved() const noexcept {
+        return false;
+    }
 
     virtual void shutdown() noexcept = 0;
 
