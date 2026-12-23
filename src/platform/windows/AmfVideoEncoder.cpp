@@ -589,6 +589,13 @@ private:
             (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_FILLER_DATA_ENABLE, false);
             (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_HEADER_INSERTION_SPACING,
                                         static_cast<amf_int64>(0));
+            if (profile_.intraRefreshEnabled) {
+                const amf_int64 mbsPerFrame = static_cast<amf_int64>(
+                    ((profile_.width + 15U) / 16U) * ((profile_.height + 15U) / 16U));
+                const amf_int64 mbsPerSlot = std::max<amf_int64>(1LL, (mbsPerFrame + 5LL) / 6LL);
+                (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_INTRA_REFRESH_NUM_MBS_PER_SLOT,
+                                            mbsPerSlot);
+            }
             (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_INPUT_FULL_RANGE_COLOR, fullRange);
             (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR, fullRange);
             (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE, colorProf);
@@ -640,6 +647,13 @@ private:
                                         AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE_IDR_ALIGNED);
             (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR,
                                         static_cast<amf_int64>(1));
+            if (profile_.intraRefreshEnabled) {
+                const amf_int64 ctbsPerFrame = static_cast<amf_int64>(
+                    ((profile_.width + 63U) / 64U) * ((profile_.height + 63U) / 64U));
+                const amf_int64 ctbsPerSlot = std::max<amf_int64>(1LL, (ctbsPerFrame + 5LL) / 6LL);
+                (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_INTRA_REFRESH_NUM_CTBS_PER_SLOT,
+                                            ctbsPerSlot);
+            }
             (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_INPUT_FULL_RANGE_COLOR, fullRange);
             (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_FULL_RANGE_COLOR, fullRange);
             (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE, colorProf);
@@ -692,6 +706,12 @@ private:
             (void)encoder_->SetProperty(
                 AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE,
                 AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE_KEY_FRAME_ALIGNED);
+            if (profile_.intraRefreshEnabled) {
+                (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_AV1_INTRA_REFRESH_MODE,
+                                            AMF_VIDEO_ENCODER_AV1_INTRA_REFRESH_MODE__CONTINUOUS);
+                (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_AV1_INTRAREFRESH_STRIPES,
+                                            static_cast<amf_int64>(6));
+            }
             (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_FULL_RANGE_COLOR, fullRange);
             (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PROFILE, colorProf);
             (void)encoder_->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES, primaries);

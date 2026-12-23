@@ -117,6 +117,8 @@ struct AdapterEncoderProfile {
 
 struct EncodeHints {
     bool forceIdr{false};
+    bool startIntraRefresh{false};
+    std::uint32_t intraRefreshFrames{0U}; ///< 0 = encoder default wave length
     std::optional<std::uint64_t> invalidateFrameIndex{};
 };
 

@@ -1455,6 +1455,19 @@ struct UnifiedAppShell::Impl {
         }
 
         ImGui::Spacing();
+        ImGui::TextDisabled("Congestion / Degradation Policy");
+        const char* degActions[] = {
+            "Hold Quality & Warn (Zero Degradation)",
+            "Step Down to Visually Lossless (Keep 4:4:4)",
+            "Reduce FPS Before Quality (Preserve Pixels)",
+        };
+        int degIdx = static_cast<int>(draftConfig.quality.degradationAction);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::Combo("##DegradationAction", &degIdx, degActions, 3)) {
+            draftConfig.quality.degradationAction = static_cast<core::DegradationAction>(degIdx);
+        }
+
+        ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
 

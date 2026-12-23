@@ -509,6 +509,16 @@ public:
         picParams.inputDuration = 1U;
         if (forceIdr) {
             picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+        } else if (hints.startIntraRefresh && intraRefreshActive_) {
+            const std::uint32_t waveFrames =
+                (hints.intraRefreshFrames >= 2U) ? hints.intraRefreshFrames : 6U;
+            if (profile_.codec == core::VideoCodec::H264) {
+                picParams.codecPicParams.h264PicParams.forceIntraRefreshWithFrameCnt = waveFrames;
+            } else if (profile_.codec == core::VideoCodec::Hevc) {
+                picParams.codecPicParams.hevcPicParams.forceIntraRefreshWithFrameCnt = waveFrames;
+            } else {
+                picParams.codecPicParams.av1PicParams.forceIntraRefreshWithFrameCnt = waveFrames;
+            }
         }
 
         if (profile_.colorSpace.hdr.enabled && forceIdr) {
@@ -1025,7 +1035,7 @@ private:
         const bool singleSliceIr =
             querySingleCap(codecGuid, NV_ENC_CAPS_SINGLE_SLICE_INTRA_REFRESH) > 0;
         const std::uint32_t irPeriod = std::max(approxFps * 2U, 30U);
-        const std::uint32_t irCount = std::clamp(approxFps / 4U, 8U, irPeriod - 1U);
+        const std::uint32_t irCount = std::clamp(approxFps / 10U, 4U, std::min(10U, irPeriod - 1U));
 
         if (profile.codec == core::VideoCodec::H264) {
             auto& h264 = outConfig.encodeCodecConfig.h264Config;

@@ -624,6 +624,13 @@ struct LiveUiCoordinator {
                 latestGuestPermissionsMask.store(flags.raw(), std::memory_order_release);
                 pendingGuestPermissionUpdate.store(true, std::memory_order_release);
             });
+            sess->setQualityAlertCallback([this](const protocol::QualityAlertMessage& alert) {
+                {
+                    std::lock_guard<std::mutex> lock(sessionCbMutex);
+                    pendingRejectBanner = "[Quality Guard] " + alert.message;
+                }
+                snapshotDirty.store(true, std::memory_order_release);
+            });
 
             auto res = std::make_unique<PendingGuestConnectResult>();
             res->connectedHostName = displayHostName;

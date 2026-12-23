@@ -1,12 +1,16 @@
 #pragma once
 
+#include "remoteplay/core/MediaTypes.hpp"
 #include "remoteplay/protocol/RtpMediaHeader.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace remoteplay::protocol {
@@ -116,6 +120,7 @@ enum class ControlMessageType : std::uint8_t {
     CursorVisibility = 7,
     CursorShape = 8,
     CursorPosition = 9,
+    QualityAlert = 10,
 };
 
 struct HeartbeatPingMessage {
@@ -166,6 +171,46 @@ struct CursorPositionMessage {
     std::int32_t y{0};
     bool visible{true};
     std::uint32_t sequence{0};
+};
+
+/// Structured quality-guard & rate-control alert codes emitted by Host (ENC-005).
+enum class QualityAlertCode : std::uint8_t {
+    None = 0,
+    BandwidthBelowLossless = 1,
+    CongestionSustained = 2,
+    PacketLossElevated = 3,
+    SteppedDownToVisuallyLossless = 4,
+    FpsReducedToPreserveQuality = 5,
+    QualityFloorHolding = 6,
+    RecoveredToPreferred = 7,
+    RpiRecoveryTriggered = 8,
+    IntraRefreshRecoveryTriggered = 9,
+};
+
+enum class QualityAlertSeverity : std::uint8_t {
+    Info = 0,
+    Warning = 1,
+    Critical = 2,
+};
+
+inline constexpr std::size_t kQualityAlertFixedBytes = 36U;
+inline constexpr std::size_t kMaxQualityAlertMessageBytes = 256U;
+
+/// Structured QualityAlert carried over `control` DataChannel (Host -> Guest + Host UI).
+struct QualityAlertMessage {
+    QualityAlertCode code{QualityAlertCode::None};
+    QualityAlertSeverity severity{QualityAlertSeverity::Info};
+    core::QualityTier activeTier{core::QualityTier::BitExactLossless};
+    core::QualityTier preferredTier{core::QualityTier::BitExactLossless};
+    core::DegradationAction appliedAction{core::DegradationAction::HoldQualityAndWarn};
+    std::uint32_t estimatedBandwidthKbps{0U};
+    std::uint32_t requiredBandwidthKbps{0U};
+    std::uint32_t targetBitrateKbps{0U};
+    std::uint16_t targetFps{60U};
+    std::uint16_t lossPermille{0U};
+    std::uint16_t rttMs{0U};
+    std::int64_t timestampUs{0};
+    std::string message{};
 };
 
 /// Fixed 48-byte binary telemetry report carried over `telemetry` (unordered, unreliable).
@@ -220,7 +265,7 @@ inline constexpr std::size_t kTelemetryReportBytes = 48U;
     }
     const auto rawType = static_cast<std::uint8_t>(in[3]);
     if (rawType < static_cast<std::uint8_t>(ControlMessageType::HeartbeatPing) ||
-        rawType > static_cast<std::uint8_t>(ControlMessageType::CursorPosition)) {
+        rawType > static_cast<std::uint8_t>(ControlMessageType::QualityAlert)) {
         return false;
     }
     const std::uint16_t len = readLe16(in.data() + 6U);
@@ -493,6 +538,68 @@ inline constexpr std::size_t kTelemetryReportBytes = 48U;
     out.droppedFrames = readLe32(p + 32U);
     out.flags = readLe32(p + 36U);
     out.reserved = readLe64(p + 40U);
+    return true;
+}
+
+/// Serializes a QualityAlertMessage into `out`. Returns total written bytes (0 on failure).
+[[nodiscard]] inline std::size_t serializeQualityAlert(std::span<std::byte> out,
+                                                       const QualityAlertMessage& msg) noexcept {
+    const std::size_t msgLen = std::min(msg.message.size(), kMaxQualityAlertMessageBytes);
+    const std::size_t payloadLen = kQualityAlertFixedBytes + msgLen;
+    if (!writeControlHeader(out, ControlMessageType::QualityAlert, 0U,
+                            static_cast<std::uint16_t>(payloadLen))) {
+        return 0U;
+    }
+    std::byte* p = out.data() + kControlHeaderBytes;
+    p[0] = static_cast<std::byte>(msg.code);
+    p[1] = static_cast<std::byte>(msg.severity);
+    p[2] = static_cast<std::byte>(msg.activeTier);
+    p[3] = static_cast<std::byte>(msg.preferredTier);
+    p[4] = static_cast<std::byte>(msg.appliedAction);
+    p[5] = std::byte{0};
+    writeLe16(p + 6U, static_cast<std::uint16_t>(msgLen));
+    writeLe32(p + 8U, msg.estimatedBandwidthKbps);
+    writeLe32(p + 12U, msg.requiredBandwidthKbps);
+    writeLe32(p + 16U, msg.targetBitrateKbps);
+    writeLe16(p + 20U, msg.targetFps);
+    writeLe16(p + 22U, msg.lossPermille);
+    writeLe16(p + 24U, msg.rttMs);
+    writeLe16(p + 26U, 0U);
+    writeLe64(p + 28U, static_cast<std::uint64_t>(msg.timestampUs));
+    if (msgLen > 0U) {
+        std::memcpy(p + kQualityAlertFixedBytes, msg.message.data(), msgLen);
+    }
+    return kControlHeaderBytes + payloadLen;
+}
+
+/// Parses a QualityAlertMessage from `in`. Returns false on malformed/truncated buffers.
+[[nodiscard]] inline bool parseQualityAlert(std::span<const std::byte> in,
+                                            QualityAlertMessage& out) {
+    ControlMessageType type{};
+    std::uint16_t len = 0U;
+    if (!peekControlMessageType(in, type, len) || type != ControlMessageType::QualityAlert ||
+        len < kQualityAlertFixedBytes) {
+        return false;
+    }
+    const std::byte* p = in.data() + kControlHeaderBytes;
+    const std::uint16_t msgLen = readLe16(p + 6U);
+    if (msgLen > kMaxQualityAlertMessageBytes ||
+        static_cast<std::size_t>(len) < kQualityAlertFixedBytes + msgLen) {
+        return false;
+    }
+    out.code = static_cast<QualityAlertCode>(std::to_integer<std::uint8_t>(p[0]));
+    out.severity = static_cast<QualityAlertSeverity>(std::to_integer<std::uint8_t>(p[1]));
+    out.activeTier = static_cast<core::QualityTier>(std::to_integer<std::uint8_t>(p[2]));
+    out.preferredTier = static_cast<core::QualityTier>(std::to_integer<std::uint8_t>(p[3]));
+    out.appliedAction = static_cast<core::DegradationAction>(std::to_integer<std::uint8_t>(p[4]));
+    out.estimatedBandwidthKbps = readLe32(p + 8U);
+    out.requiredBandwidthKbps = readLe32(p + 12U);
+    out.targetBitrateKbps = readLe32(p + 16U);
+    out.targetFps = readLe16(p + 20U);
+    out.lossPermille = readLe16(p + 22U);
+    out.rttMs = readLe16(p + 24U);
+    out.timestampUs = static_cast<std::int64_t>(readLe64(p + 28U));
+    out.message.assign(reinterpret_cast<const char*>(p + kQualityAlertFixedBytes), msgLen);
     return true;
 }
 

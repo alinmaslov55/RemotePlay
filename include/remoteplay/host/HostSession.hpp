@@ -167,6 +167,9 @@ struct HostSessionStats {
     std::uint64_t mailboxDroppedFrames{0U};
     std::uint64_t pliCount{0U};
     std::uint64_t rpiCount{0U};
+    std::uint64_t intraRefreshRecoveries{0U};
+    std::uint32_t activeTargetFps{60U};
+    std::optional<protocol::QualityAlertMessage> lastQualityAlert{};
     std::size_t activeThreads{0U};
     std::size_t activeResources{0U};
     std::int64_t sessionStartedAtUs{0};
@@ -189,6 +192,7 @@ public:
     using StateChangedCallback = protocol::SessionStateMachine::StateChangedCallback;
     using NegotiatedCallback = std::function<void(const media::NegotiatedPipelineConfig&)>;
     using NegotiationRejectedCallback = std::function<void(std::string_view explanation)>;
+    using QualityAlertCallback = std::function<void(const protocol::QualityAlertMessage&)>;
 
     HostSession();
     ~HostSession();
@@ -201,6 +205,8 @@ public:
     void setStateChangedCallback(StateChangedCallback callback);
     void setNegotiatedCallback(NegotiatedCallback callback);
     void setNegotiationRejectedCallback(NegotiationRejectedCallback callback);
+    void setQualityAlertCallback(QualityAlertCallback callback);
+    void updateQualityPolicy(const core::QualityPolicy& policy) noexcept;
 
     /// Starts Host LAN signaling & discovery (Idle -> DiscoveringOrSignaling).
     [[nodiscard]] core::Status start(const HostSessionConfig& config,

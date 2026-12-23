@@ -257,6 +257,10 @@ buildQsvEncodeParams(const core::VideoProfile& profile, core::PixelFormat inputF
         b.co2.LookAheadDepth = 0U;
         b.co2.BRefType = MFX_B_REF_OFF;
         b.co2.RepeatPPS = MFX_CODINGOPTION_ON;
+        if (profile.intraRefreshEnabled) {
+            b.co2.IntRefType = MFX_REFRESH_HORIZONTAL;
+            b.co2.IntRefCycleSize = 6U;
+        }
         attachExt(&b.co2.Header);
 
         b.co3.Header.BufferId = MFX_EXTBUFF_CODING_OPTION3;

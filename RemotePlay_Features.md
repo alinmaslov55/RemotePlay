@@ -197,7 +197,7 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `ENC-002` | NVIDIA NVENC Zero-Copy Encoder (H.264/HEVC/AV1, 4:4:4 & Lossless) | Host | Phase 1 | P0 | `ENC-001`, `CAP-003` | `Done` |
 | `ENC-003` | AMD AMF Zero-Copy Hardware Encoder (H.264/HEVC/AV1, 10-bit) | Host | Phase 3 | P1 | `ENC-001`, `CAP-003` | `Done` |
 | `ENC-004` | Intel QuickSync / oneVPL Zero-Copy Hardware Encoder | Host | Phase 3 | P1 | `ENC-001`, `CAP-003` | `Done` |
-| `ENC-005` | Dynamic Rate Control, Intra-Refresh & Zero-Degradation Quality Guard | Host | Phase 3 | P0 | `ENC-001`, `ENC-002`, `NET-002` | `Not Started` |
+| `ENC-005` | Dynamic Rate Control, Intra-Refresh & Zero-Degradation Quality Guard | Host | Phase 3 | P0 | `ENC-001`, `ENC-002`, `NET-002` | `Done` |
 | `DEC-001` | Hardware Video Decoder Abstraction & D3D11VA/NVDEC Zero-Copy Decode | Guest | Phase 1 | P0 | `FND-002`, `FND-004`, `ENC-001` | `Done` |
 | `DEC-002` | 4:4:4 Chroma, 10-Bit Color Depth & HDR10 Passthrough Decode Pipeline | Guest | Phase 1 | P0 | `DEC-001` | `Done` |
 | `DEC-003` | Ultra-Low-Latency Direct3D 11/12 Flip-Model Zero-Copy Renderer | Guest | Phase 1 | P0 | `DEC-001` | `Done` |
@@ -524,7 +524,7 @@ flowchart TD
   - Encode latency `<= 3.5 ms` at `1080p60` on Intel Arc / Iris Xe with zero system-RAM surface copies.
 
 #### `ENC-005` — Dynamic Rate Control, Intra-Refresh & Zero-Degradation Quality Guard
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Host` | **Phase:** `Phase 3` | **Priority:** `P0`
 - **Dependencies:** `ENC-001`, `ENC-002`, `NET-002`
 - **What Needs to Be Done:**

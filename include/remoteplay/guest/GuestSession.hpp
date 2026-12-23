@@ -80,6 +80,7 @@ struct GuestSessionStats {
     std::size_t activeThreads{0U};
     std::size_t activeResources{0U};
     std::optional<media::AudioRendererStats> audioRendererStats{};
+    std::optional<protocol::QualityAlertMessage> lastQualityAlert{};
     std::string lastExplanation{};
 };
 
@@ -95,6 +96,7 @@ public:
     using CursorVisibilityCallback = std::function<void(bool visible)>;
     using CursorShapeCallback = std::function<void(const core::CursorShapeData& shape)>;
     using PermissionUpdatedCallback = std::function<void(core::PermissionFlags flags)>;
+    using QualityAlertCallback = std::function<void(const protocol::QualityAlertMessage& alert)>;
 
     GuestSession();
     ~GuestSession();
@@ -110,6 +112,7 @@ public:
     void setCursorVisibilityCallback(CursorVisibilityCallback callback);
     void setCursorShapeCallback(CursorShapeCallback callback);
     void setPermissionUpdatedCallback(PermissionUpdatedCallback callback);
+    void setQualityAlertCallback(QualityAlertCallback callback);
 
     /// Discovers a LAN Host automatically via mDNS / UDP multicast (optionally filtering by
     /// `expectedHostDeviceId`), then executes pinned TLS 1.3 + LanDirectOnly handshake and

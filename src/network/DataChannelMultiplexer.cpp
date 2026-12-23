@@ -165,6 +165,7 @@ struct DataChannelMultiplexer::Impl {
     CursorVisibilityCallback onCursorVisibilityCb{};
     CursorShapeCallback onCursorShapeCb{};
     CursorPositionCallback onCursorPositionCb{};
+    QualityAlertCallback onQualityAlertCb{};
     DeadPeerCallback onDeadPeerCb{};
 
     std::jthread monitorThread{};
@@ -482,6 +483,19 @@ struct DataChannelMultiplexer::Impl {
                         }
                         if (cb) {
                             cb(pos);
+                        }
+                        return;
+                    }
+                } else if (msgType == protocol::ControlMessageType::QualityAlert) {
+                    protocol::QualityAlertMessage alert{};
+                    if (protocol::parseQualityAlert(payload, alert)) {
+                        QualityAlertCallback cb;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            cb = onQualityAlertCb;
+                        }
+                        if (cb) {
+                            cb(alert);
                         }
                         return;
                     }
@@ -907,6 +921,18 @@ DataChannelMultiplexer::sendCursorPosition(const protocol::CursorPositionMessage
     return send(protocol::DataChannelKind::Control, buf);
 }
 
+core::Status DataChannelMultiplexer::sendQualityAlert(const protocol::QualityAlertMessage& alert) {
+    std::array<std::byte, protocol::kControlHeaderBytes + protocol::kQualityAlertFixedBytes +
+                              protocol::kMaxQualityAlertMessageBytes>
+        buf{};
+    const std::size_t n = protocol::serializeQualityAlert(buf, alert);
+    if (n == 0U) {
+        return core::makeError(core::ErrorCode::InternalError,
+                               "Failed to serialize QualityAlertMessage");
+    }
+    return send(protocol::DataChannelKind::Control, std::span<const std::byte>(buf.data(), n));
+}
+
 core::Status DataChannelMultiplexer::sendTelemetry(const protocol::TelemetryReportMessage& report) {
     std::array<std::byte, protocol::kTelemetryReportBytes> buf{};
     if (!protocol::serializeTelemetryReport(buf, report)) {
@@ -969,6 +995,11 @@ void DataChannelMultiplexer::onCursorShapeReceived(CursorShapeCallback callback)
 void DataChannelMultiplexer::onCursorPositionReceived(CursorPositionCallback callback) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->onCursorPositionCb = std::move(callback);
+}
+
+void DataChannelMultiplexer::onQualityAlertReceived(QualityAlertCallback callback) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->onQualityAlertCb = std::move(callback);
 }
 
 void DataChannelMultiplexer::onDeadPeer(DeadPeerCallback callback) {

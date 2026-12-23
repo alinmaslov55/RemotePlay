@@ -71,6 +71,7 @@ struct GuestSession::Impl {
     media::DecoderCapabilities decoderCaps{};
     core::SessionId activeSessionId{};
     std::optional<protocol::NegotiatedConfigCommit> committed{};
+    std::optional<protocol::QualityAlertMessage> lastQualityAlert{};
     std::string lastExplanation{};
     std::uint32_t activeEpoch{0U};
 
@@ -81,6 +82,7 @@ struct GuestSession::Impl {
     CursorVisibilityCallback onCursorVisibilityCb{};
     CursorShapeCallback onCursorShapeCb{};
     PermissionUpdatedCallback onPermissionUpdatedCb{};
+    QualityAlertCallback onQualityAlertCb{};
     std::atomic<std::uint32_t> grantedPermissionsMask_{
         core::PermissionFlags::spectatorOnly().raw()};
     std::atomic<bool> hasPermissionUpdate_{false};
@@ -827,6 +829,20 @@ struct GuestSession::Impl {
                 cb(nextFlags);
             }
         });
+        dataMux.onQualityAlertReceived([this](const protocol::QualityAlertMessage& alert) {
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                lastQualityAlert = alert;
+            }
+            QualityAlertCallback cb;
+            {
+                std::lock_guard<std::mutex> lock(cbMutex);
+                cb = onQualityAlertCb;
+            }
+            if (cb) {
+                cb(alert);
+            }
+        });
         dataMux.onDeadPeer([this](network::DeadPeerReason reason) {
             ControlEvent ev{};
             ev.kind = EventKind::DeadPeer;
@@ -1009,6 +1025,11 @@ void GuestSession::setCursorShapeCallback(CursorShapeCallback callback) {
 void GuestSession::setPermissionUpdatedCallback(PermissionUpdatedCallback callback) {
     std::lock_guard<std::mutex> lock(impl_->cbMutex);
     impl_->onPermissionUpdatedCb = std::move(callback);
+}
+
+void GuestSession::setQualityAlertCallback(QualityAlertCallback callback) {
+    std::lock_guard<std::mutex> lock(impl_->cbMutex);
+    impl_->onQualityAlertCb = std::move(callback);
 }
 
 core::Status
@@ -1278,6 +1299,7 @@ GuestSessionStats GuestSession::stats() const {
     {
         std::lock_guard<std::mutex> lock(impl_->stateMutex);
         s.lastExplanation = impl_->lastExplanation;
+        s.lastQualityAlert = impl_->lastQualityAlert;
     }
     return s;
 }

@@ -13,6 +13,7 @@
 #include "remoteplay/media/CaptureMetadataUtils.hpp"
 #include "remoteplay/media/CaptureTargets.hpp"
 #include "remoteplay/media/EncoderCapabilityRegistry.hpp"
+#include "remoteplay/media/EncoderRateController.hpp"
 #include "remoteplay/media/VideoCaptureFactory.hpp"
 #include "remoteplay/media/VideoEncoderFactory.hpp"
 #include "remoteplay/network/DataChannelMultiplexer.hpp"
@@ -121,6 +122,18 @@ struct HostSession::Impl {
     mutable std::mutex cbMutex{};
     NegotiatedCallback onNegotiatedCb{};
     NegotiationRejectedCallback onRejectedCb{};
+    QualityAlertCallback onQualityAlertCb{};
+
+    // Dynamic Rate Controller & Zero-Degradation Quality Guard
+    mutable std::mutex rateCtrlMutex{};
+    media::EncoderRateController rateController{};
+    std::optional<protocol::QualityAlertMessage> lastQualityAlert{};
+    std::atomic<bool> startIntraRefreshRequested{false};
+    std::atomic<std::uint32_t> pendingIntraRefreshFrames{6U};
+    std::atomic<std::uint32_t> activeTargetFps{60U};
+    std::int64_t lastRateEvalUs{0};
+    std::int64_t lastEncodedFrameEmitUs{0};
+    std::uint64_t bytesAtLastRateEval{0U};
 
     // Snapshot guard for cross-thread getters
     mutable std::mutex stateMutex{};
@@ -413,7 +426,7 @@ struct HostSession::Impl {
             }
         }
 
-        // 3. Hardware Video Encoder init or reconfigure
+        // 3. Hardware Video Encoder init or reconfigure + ENC-005 Rate Controller binding
         if (deps.videoEncoder) {
             if (!encoderInitialized) {
                 if (auto st = deps.videoEncoder->initialize(gpuDev, cfg.videoProfile);
@@ -426,6 +439,16 @@ struct HostSession::Impl {
                     return st;
                 }
             }
+        }
+        {
+            std::lock_guard<std::mutex> rlock(rateCtrlMutex);
+            rateController.configure(cfg.videoProfile,
+                                     media::qualityTierFromFidelityPreset(cfg.activePreset),
+                                     encoderCaps, config.qualityPolicy);
+            activeTargetFps.store(rateController.activeTargetFps(), std::memory_order_release);
+            lastRateEvalUs = core::nowUs();
+            lastEncodedFrameEmitUs = 0;
+            bytesAtLastRateEval = encodedBytesTotal.load(std::memory_order_relaxed);
         }
 
         // 4. MediaTransportSender (zero-copy RTP + Cauchy RS FEC + Pacer)
@@ -452,18 +475,53 @@ struct HostSession::Impl {
                 return st;
             }
 
-            mediaSender.onPliRequested([this](std::uint32_t) {
+            mediaSender.onPliRequested([this](std::uint32_t corruptedFrameId) {
                 pliCount.fetch_add(1U, std::memory_order_relaxed);
-                forceIdrRequested.store(true, std::memory_order_release);
-                if (deps.videoEncoder) {
-                    deps.videoEncoder->requestIdr();
+                media::RecoveryAction act{};
+                {
+                    std::lock_guard<std::mutex> rlock(rateCtrlMutex);
+                    act = rateController.onPliFeedback(corruptedFrameId, core::nowUs());
+                }
+                if (act.invalidateFrameIndex.has_value()) {
+                    pendingInvalidateFrame.store(*act.invalidateFrameIndex,
+                                                 std::memory_order_release);
+                    if (deps.videoEncoder) {
+                        deps.videoEncoder->invalidateReferenceFrame(*act.invalidateFrameIndex);
+                    }
+                } else if (act.startIntraRefresh) {
+                    pendingIntraRefreshFrames.store(act.intraRefreshFrames,
+                                                    std::memory_order_release);
+                    startIntraRefreshRequested.store(true, std::memory_order_release);
+                } else if (act.forceIdr) {
+                    forceIdrRequested.store(true, std::memory_order_release);
+                    if (deps.videoEncoder) {
+                        deps.videoEncoder->requestIdr();
+                    }
                 }
             });
-            mediaSender.onRpiRequested([this](std::uint32_t corruptedFrameId, std::uint32_t) {
+            mediaSender.onRpiRequested([this](std::uint32_t corruptedFrameId,
+                                              std::uint32_t lastGoodId) {
                 rpiCount.fetch_add(1U, std::memory_order_relaxed);
-                pendingInvalidateFrame.store(corruptedFrameId, std::memory_order_release);
-                if (deps.videoEncoder) {
-                    deps.videoEncoder->invalidateReferenceFrame(corruptedFrameId);
+                media::RecoveryAction act{};
+                {
+                    std::lock_guard<std::mutex> rlock(rateCtrlMutex);
+                    act = rateController.onRpiFeedback(corruptedFrameId, lastGoodId, core::nowUs());
+                }
+                if (act.invalidateFrameIndex.has_value()) {
+                    pendingInvalidateFrame.store(*act.invalidateFrameIndex,
+                                                 std::memory_order_release);
+                    if (deps.videoEncoder) {
+                        deps.videoEncoder->invalidateReferenceFrame(*act.invalidateFrameIndex);
+                    }
+                } else if (act.startIntraRefresh) {
+                    pendingIntraRefreshFrames.store(act.intraRefreshFrames,
+                                                    std::memory_order_release);
+                    startIntraRefreshRequested.store(true, std::memory_order_release);
+                } else if (act.forceIdr) {
+                    forceIdrRequested.store(true, std::memory_order_release);
+                    if (deps.videoEncoder) {
+                        deps.videoEncoder->requestIdr();
+                    }
                 }
             });
             mediaSenderInitialized = true;
@@ -772,6 +830,83 @@ struct HostSession::Impl {
                 continue;
             }
 
+            // Periodic closed-loop transport feedback & Zero-Degradation Quality Guard
+            const std::int64_t nowUs = core::nowUs();
+            if (mediaSenderInitialized && (nowUs - lastRateEvalUs) >= 50'000LL) {
+                const auto txStats = mediaSender.stats();
+                const std::uint64_t curBytes = encodedBytesTotal.load(std::memory_order_relaxed);
+                const std::int64_t dtUs = std::max<std::int64_t>(1LL, nowUs - lastRateEvalUs);
+                const std::uint64_t actualBps =
+                    ((curBytes - bytesAtLastRateEval) * 8ULL * 1'000'000ULL) /
+                    static_cast<std::uint64_t>(dtUs);
+                lastRateEvalUs = nowUs;
+                bytesAtLastRateEval = curBytes;
+
+                media::TransportFeedbackSnapshot fb{};
+                fb.nowUs = nowUs;
+                fb.estimatedBandwidthBps = txStats.bwe.estimatedBitrateBps;
+                fb.actualEncodedBps = actualBps;
+                fb.smoothedLossRate = txStats.bwe.smoothedLossRate;
+                fb.rttMs = txStats.bwe.rttMs;
+                fb.congestion = (txStats.bwe.signal == network::CongestionSignal::Overusing)
+                                    ? media::RateCongestionState::Overusing
+                                    : ((txStats.bwe.signal == network::CongestionSignal::Underusing)
+                                           ? media::RateCongestionState::Underusing
+                                           : media::RateCongestionState::Normal);
+                fb.nackRetransmitsTotal = txStats.nackRetransmitsSent;
+                fb.rpiRequestsTotal = txStats.rpiRequestsReceived;
+                fb.pliRequestsTotal = txStats.pliRequestsReceived;
+
+                media::RateControlDecision decision{};
+                {
+                    std::lock_guard<std::mutex> rlock(rateCtrlMutex);
+                    decision = rateController.evaluate(fb);
+                }
+
+                if (decision.recommendedLossRateOverride.has_value()) {
+                    mediaSender.setObservedLossRateOverride(*decision.recommendedLossRateOverride);
+                }
+                if (decision.targetFpsChanged) {
+                    activeTargetFps.store(decision.targetFps, std::memory_order_release);
+                }
+                if (decision.reconfigureEncoder && deps.videoEncoder) {
+                    auto reSt = deps.videoEncoder->reconfigure(decision.updatedProfile);
+                    if (!reSt.has_value()) {
+                        RP_LOG_WARN(core::LogCategory::Encode,
+                                    "ENC-005 dynamic encoder reconfigure failed: {}",
+                                    reSt.error().message);
+                    }
+                }
+                if (decision.alert.has_value()) {
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex);
+                        lastQualityAlert = *decision.alert;
+                    }
+                    if (dataMux.isChannelOpen(protocol::DataChannelKind::Control)) {
+                        (void)dataMux.sendQualityAlert(*decision.alert);
+                    }
+                    QualityAlertCallback alertCb;
+                    {
+                        std::lock_guard<std::mutex> lock(cbMutex);
+                        alertCb = onQualityAlertCb;
+                    }
+                    if (alertCb) {
+                        alertCb(*decision.alert);
+                    }
+                }
+            }
+
+            // FPS pacing gate when ReduceFpsBeforeQuality steps target FPS down
+            const std::uint32_t pacedFps = activeTargetFps.load(std::memory_order_acquire);
+            if (pacedFps > 0U && lastEncodedFrameEmitUs > 0) {
+                const std::int64_t minIntervalUs =
+                    static_cast<std::int64_t>(920'000ULL / static_cast<std::uint64_t>(pacedFps));
+                if ((nowUs - lastEncodedFrameEmitUs) < minIntervalUs) {
+                    continue;
+                }
+            }
+            lastEncodedFrameEmitUs = nowUs;
+
             core::GpuVideoFrame inputFrame = captureMailbox.readSlot();
             core::GpuVideoFrame encodeFrame = inputFrame;
             if (deps.colorProcessor) {
@@ -786,6 +921,12 @@ struct HostSession::Impl {
 
             media::EncodeHints hints{};
             hints.forceIdr = forceIdrRequested.exchange(false, std::memory_order_acq_rel);
+            hints.startIntraRefresh =
+                startIntraRefreshRequested.exchange(false, std::memory_order_acq_rel);
+            if (hints.startIntraRefresh) {
+                hints.intraRefreshFrames =
+                    pendingIntraRefreshFrames.load(std::memory_order_acquire);
+            }
             const std::uint64_t inv =
                 pendingInvalidateFrame.exchange(0U, std::memory_order_acq_rel);
             if (inv != 0U) {
@@ -801,6 +942,10 @@ struct HostSession::Impl {
                         !deps.permissionManager->has(core::Permission::ViewScreen)) {
                         videoFramesSuppressedByPermission.fetch_add(1U, std::memory_order_relaxed);
                         return;
+                    }
+                    {
+                        std::lock_guard<std::mutex> rlock(rateCtrlMutex);
+                        rateController.noteEncodedFrame(pkt.frameIndex);
                     }
                     (void)mediaSender.sendVideoFrame(pkt);
                     encodedBytesTotal.fetch_add(pkt.payload.size(), std::memory_order_relaxed);
@@ -1703,6 +1848,23 @@ void HostSession::setNegotiationRejectedCallback(NegotiationRejectedCallback cal
     impl_->onRejectedCb = std::move(callback);
 }
 
+void HostSession::setQualityAlertCallback(QualityAlertCallback callback) {
+    std::lock_guard<std::mutex> lock(impl_->cbMutex);
+    impl_->onQualityAlertCb = std::move(callback);
+}
+
+void HostSession::updateQualityPolicy(const core::QualityPolicy& policy) noexcept {
+    if (!impl_) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl_->stateMutex);
+        impl_->config.qualityPolicy = policy;
+    }
+    std::lock_guard<std::mutex> rlock(impl_->rateCtrlMutex);
+    impl_->rateController.updatePolicy(policy);
+}
+
 core::Status HostSession::start(const HostSessionConfig& config, HostSessionDependencies deps) {
     if (impl_->stateMachine.currentState() != protocol::SessionState::Idle) {
         return core::makeError(core::ErrorCode::AlreadyInitialized,
@@ -2135,6 +2297,11 @@ HostSessionStats HostSession::stats() const {
     s.mailboxDroppedFrames = impl_->captureMailbox.droppedFrameCount();
     s.pliCount = impl_->pliCount.load(std::memory_order_relaxed);
     s.rpiCount = impl_->rpiCount.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> rlock(impl_->rateCtrlMutex);
+        s.intraRefreshRecoveries = impl_->rateController.intraRefreshRecoveriesCount();
+    }
+    s.activeTargetFps = impl_->activeTargetFps.load(std::memory_order_relaxed);
     s.activeThreads = activeThreadCount();
     s.activeResources = activeResourceCount();
     {
@@ -2167,6 +2334,7 @@ HostSessionStats HostSession::stats() const {
         s.activeGuestTrusted = impl_->activeGuestTrusted;
         s.sessionStartedAtUs = impl_->sessionStartedAtUs;
         s.lastExplanation = impl_->lastExplanation;
+        s.lastQualityAlert = impl_->lastQualityAlert;
         if (impl_->negotiated.has_value()) {
             const auto& vp = impl_->negotiated->videoProfile;
             const char* codecStr = (vp.codec == core::VideoCodec::Av1)
