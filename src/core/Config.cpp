@@ -221,6 +221,9 @@ std::atomic<std::uint64_t> g_tempFileCounter{0};
         {"gameFocusGuard", c.host.gameFocusGuard},
         {"enableAudioCapture", c.host.enableAudioCapture},
         {"audioTargetProcessId", c.host.audioTargetProcessId},
+        {"captureMonitorIndex", c.host.captureMonitorIndex},
+        {"excludeSelfFromCapture", c.host.excludeSelfFromCapture},
+        {"preferWgcCapture", c.host.preferWgcCapture},
         {"killSwitchChord", c.host.killSwitchChord},
     };
 
@@ -337,6 +340,10 @@ std::atomic<std::uint64_t> g_tempFileCounter{0};
         c.host.gameFocusGuard = h.value("gameFocusGuard", c.host.gameFocusGuard);
         c.host.enableAudioCapture = h.value("enableAudioCapture", c.host.enableAudioCapture);
         c.host.audioTargetProcessId = h.value("audioTargetProcessId", c.host.audioTargetProcessId);
+        c.host.captureMonitorIndex = h.value("captureMonitorIndex", c.host.captureMonitorIndex);
+        c.host.excludeSelfFromCapture =
+            h.value("excludeSelfFromCapture", c.host.excludeSelfFromCapture);
+        c.host.preferWgcCapture = h.value("preferWgcCapture", c.host.preferWgcCapture);
         c.host.killSwitchChord = h.value("killSwitchChord", c.host.killSwitchChord);
     }
 

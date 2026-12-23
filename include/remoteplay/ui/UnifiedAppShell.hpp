@@ -64,6 +64,9 @@ public:
     void showWindow() noexcept;
     void hideToTray() noexcept;
     void setSettingsDrawerOpen(bool open) noexcept;
+    /// Excludes or re-includes RemotePlay's own shell window from Host screen capture using
+    /// Windows `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`.
+    void setExcludeFromCapture(bool exclude) noexcept;
     void showTrayNotification(std::string_view title, std::string_view message,
                               bool warning = false) noexcept;
 

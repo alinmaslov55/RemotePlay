@@ -844,4 +844,11 @@ std::unique_ptr<IVideoCapture> createPlatformVideoCapture() {
     return std::make_unique<DxgiDesktopDuplication>();
 }
 
+std::unique_ptr<IVideoCapture> createPlatformVideoCapture(VideoCaptureBackend backend) {
+    if (backend == VideoCaptureBackend::WindowsGraphicsCapture) {
+        return createWgcVideoCapture();
+    }
+    return std::make_unique<DxgiDesktopDuplication>();
+}
+
 } // namespace remoteplay::media

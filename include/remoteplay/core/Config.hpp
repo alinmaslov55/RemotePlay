@@ -27,6 +27,9 @@ struct HostConfig {
     bool gameFocusGuard{true};
     bool enableAudioCapture{true};
     std::uint32_t audioTargetProcessId{0};
+    std::uint32_t captureMonitorIndex{0};
+    bool excludeSelfFromCapture{true};
+    bool preferWgcCapture{false};
     std::string killSwitchChord{"Ctrl+Alt+Shift+Pause"};
 
     [[nodiscard]] bool operator==(const HostConfig&) const = default;

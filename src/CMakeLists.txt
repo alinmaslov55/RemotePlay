@@ -77,8 +77,10 @@ rp_add_module(
     WIN32_LIBS
         d3d11
         dxgi
+        dwmapi
         mmdevapi
         ole32
+        runtimeobject
 )
 
 # 5. rp_network (depends on: rp_core, rp_protocol, rp_security)

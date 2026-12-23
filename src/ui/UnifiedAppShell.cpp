@@ -3,6 +3,7 @@
 #include "remoteplay/core/Clock.hpp"
 #include "remoteplay/core/Logging.hpp"
 #include "remoteplay/core/Version.hpp"
+#include "remoteplay/media/CaptureTargets.hpp"
 #include "remoteplay/protocol/LanDiscoveryProtocol.hpp"
 #include "remoteplay/ui/SdlDxgiOverlayHost.hpp"
 #include "remoteplay/ui/UiTheme.hpp"
@@ -421,18 +422,103 @@ struct UnifiedAppShell::Impl {
         }
 
         if (snapshot.hostOnline) {
-            ImGui::Text("TLS 1.3 Listening Port: %u   |   Active Guest: %s",
-                        snapshot.hostSignalingPort,
+            const char* capBackendLabel = (snapshot.hostActiveCaptureBackend ==
+                                           media::VideoCaptureBackend::WindowsGraphicsCapture)
+                                              ? "WGC (Zero-Copy)"
+                                              : "DXGI Desktop Duplication";
+            ImGui::Text("TLS 1.3 Port: %u  |  Capture: %s (Monitor %u)  |  Active Guest: %s",
+                        snapshot.hostSignalingPort, capBackendLabel,
+                        snapshot.hostActiveMonitorIndex,
                         isGuestConnected
                             ? (snapshot.activeGuestName.empty() ? "Connecting..."
                                                                 : snapshot.activeGuestName.c_str())
-                            : "None (Ready for pairing & streaming)");
+                            : "None (Ready)");
         } else {
             ImGui::TextDisabled("Host is OFFLINE — 0 listening sockets, capture devices, or "
                                 "encoder handles active.");
         }
         ImGui::EndChild();
         ImGui::PopStyleColor(2);
+
+        ImGui::Spacing();
+
+        // Capture Source Bar: Multi-Monitor Selector + Optional Single-Window WGC Capture
+        ImGui::BeginChild("##HostCaptureSourceBar", ImVec2(0.0F, 56.0F), true,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(toImVec4(pal.accent), "Capture Source:");
+        ImGui::SameLine(0.0F, 10.0F);
+
+        std::string currentSourceLabel =
+            "Monitor " + std::to_string(snapshot.hostActiveMonitorIndex);
+        if (snapshot.hostActiveWindowHandle.valid()) {
+            currentSourceLabel = "Window";
+            for (const auto& w : snapshot.hostWindows) {
+                if (w.handle.ptr == snapshot.hostActiveWindowHandle.ptr) {
+                    currentSourceLabel = "Window: " + w.title;
+                    break;
+                }
+            }
+        } else {
+            for (const auto& m : snapshot.hostMonitors) {
+                if (m.monitorIndex == snapshot.hostActiveMonitorIndex) {
+                    currentSourceLabel = "Monitor " + std::to_string(m.monitorIndex) + ": " +
+                                         std::to_string(m.width) + "x" + std::to_string(m.height) +
+                                         "@" + std::to_string(m.refreshRateHz) + "Hz" +
+                                         (m.hdrEnabled ? " [HDR]" : "");
+                    break;
+                }
+            }
+        }
+
+        ImGui::SetNextItemWidth(380.0F);
+        if (ImGui::BeginCombo("##CaptureSourceCombo", currentSourceLabel.c_str())) {
+            for (const auto& m : snapshot.hostMonitors) {
+                const std::string itemLbl =
+                    "Monitor " + std::to_string(m.monitorIndex) + " (" + std::to_string(m.width) +
+                    "x" + std::to_string(m.height) + "@" + std::to_string(m.refreshRateHz) + "Hz" +
+                    (m.hdrEnabled ? " HDR" : "") + ") — " + m.adapterName;
+                const bool selected = !snapshot.hostActiveWindowHandle.valid() &&
+                                      (m.monitorIndex == snapshot.hostActiveMonitorIndex);
+                if (ImGui::Selectable(itemLbl.c_str(), selected)) {
+                    UiCommand cmd{};
+                    cmd.kind = UiCommandKind::SelectCaptureTarget;
+                    cmd.monitorIndex = m.monitorIndex;
+                    cmd.captureBackend = snapshot.config.host.preferWgcCapture
+                                             ? media::VideoCaptureBackend::WindowsGraphicsCapture
+                                             : media::VideoCaptureBackend::Auto;
+                    pushCommand(std::move(cmd));
+                }
+            }
+            if (!snapshot.hostWindows.empty()) {
+                ImGui::Separator();
+                for (const auto& w : snapshot.hostWindows) {
+                    const std::string itemLbl = "Window: " + w.title + " [" + w.processName + " " +
+                                                std::to_string(w.width) + "x" +
+                                                std::to_string(w.height) + "]";
+                    const bool selected = (w.handle.ptr == snapshot.hostActiveWindowHandle.ptr);
+                    if (ImGui::Selectable(itemLbl.c_str(), selected)) {
+                        UiCommand cmd{};
+                        cmd.kind = UiCommandKind::SelectCaptureTarget;
+                        cmd.targetWindow = w.handle;
+                        cmd.captureBackend = media::VideoCaptureBackend::WindowsGraphicsCapture;
+                        pushCommand(std::move(cmd));
+                    }
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Refresh Sources")) {
+            UiCommand cmd{};
+            cmd.kind = UiCommandKind::RefreshCaptureTargets;
+            pushCommand(std::move(cmd));
+        }
+        if (snapshot.hostLastCaptureSwitchMs > 0.0) {
+            ImGui::SameLine(0.0F, 12.0F);
+            ImGui::TextDisabled("Last switch: %.1f ms", snapshot.hostLastCaptureSwitchMs);
+        }
+        ImGui::EndChild();
 
         ImGui::Spacing();
 
@@ -1070,6 +1156,10 @@ struct UnifiedAppShell::Impl {
         ImGui::Checkbox("Prefer Direct LAN (Zero Server)", &draftConfig.network.preferLanDirect);
         ImGui::Checkbox("Allow Trusted Guests Unattended",
                         &draftConfig.host.allowUnattendedTrusted);
+        ImGui::Checkbox("Exclude RemotePlay Window from Capture",
+                        &draftConfig.host.excludeSelfFromCapture);
+        ImGui::Checkbox("Prefer WGC Capture (Optimus / Hybrid GPU)",
+                        &draftConfig.host.preferWgcCapture);
         ImGui::Checkbox("Minimize to System Tray on Close", &draftMinimizeToTray);
 
         ImGui::Spacing();
@@ -1331,6 +1421,15 @@ void UnifiedAppShell::setExternalEventCallback(ExternalEventCallback callback) {
 void UnifiedAppShell::setActiveStreamingMode(bool active) noexcept {
     if (impl_) {
         impl_->activeStreamingMode = active;
+    }
+}
+
+void UnifiedAppShell::setExcludeFromCapture(bool exclude) noexcept {
+    if (!impl_ || impl_->window == nullptr) {
+        return;
+    }
+    if (auto hwndRes = extractNativeWindowHandle(impl_->window); hwndRes.has_value()) {
+        (void)media::setWindowExcludedFromCapture(*hwndRes, exclude);
     }
 }
 

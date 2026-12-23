@@ -90,6 +90,7 @@ public:
     void updateHostKillSwitchChord(std::string chord);
     void setEmergencyKillAlertCallback(EmergencyKillAlertCallback callback);
     void setIncomingApprovalCallback(IncomingApprovalCallback callback);
+    [[nodiscard]] core::Status switchHostCaptureTarget(const host::CaptureTargetSelection& target);
     [[nodiscard]] host::HostRuntimeSnapshot hostRuntimeSnapshot() const;
 
 private:

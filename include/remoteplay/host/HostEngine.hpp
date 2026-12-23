@@ -53,6 +53,10 @@ struct HostRuntimeSnapshot {
     std::uint64_t audioFramesSent{0U};
     std::uint64_t inputPacketsDroppedByPermission{0U};
     std::uint64_t droppedFrames{0U};
+    media::VideoCaptureBackend activeCaptureBackend{
+        media::VideoCaptureBackend::DxgiDesktopDuplication};
+    std::uint32_t activeMonitorIndex{0U};
+    double lastCaptureSwitchMs{0.0};
 };
 
 /// Isolated Host engine interface owning screen/audio capture, hardware encoding,
@@ -103,6 +107,10 @@ public:
     virtual void updateKillSwitchChord(std::string /*chord*/) {}
     virtual void setEmergencyKillAlertCallback(EmergencyKillAlertCallback /*cb*/) {}
     virtual void setIncomingApprovalCallback(IncomingApprovalCallback /*cb*/) {}
+    [[nodiscard]] virtual core::Status
+    switchCaptureTarget(const CaptureTargetSelection& /*target*/) {
+        return {};
+    }
 
 protected:
     IHostEngine() = default;

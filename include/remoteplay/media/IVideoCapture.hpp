@@ -11,9 +11,19 @@
 
 namespace remoteplay::media {
 
+/// Screen capture backend strategy.
+enum class VideoCaptureBackend : std::uint8_t {
+    Auto = 0,                   ///< DXGI on single-GPU monitors; WGC on Optimus dGPU / windows
+    DxgiDesktopDuplication = 1, ///< DXGI Desktop Duplication (monitor only, dirty/move rects)
+    WindowsGraphicsCapture = 2, ///< Windows.Graphics.Capture (Optimus dGPU + single-window)
+};
+
 struct VideoCaptureConfig {
+    VideoCaptureBackend backend{VideoCaptureBackend::Auto};
     std::uint32_t monitorIndex{0};
+    core::NativeWindowHandle targetWindow{}; ///< When valid, captures this single window via WGC
     bool captureCursorMetadata{true};
+    bool disableCaptureBorder{true}; ///< WGC IsBorderRequired(false) where OS supports it
     bool excludeSelfWindows{true};
     bool useInternalTextureRing{
         true}; ///< True: GPU-only copy to 3-slot VRAM ring & release DWM immediately

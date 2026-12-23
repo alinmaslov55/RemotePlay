@@ -1,8 +1,8 @@
 # RemotePlay — Requirements Analysis & Feature Implementation Specification
 
-> **Baseline Architecture Reference:** [RemotePlay_Project_Architecture.md](RemotePlay_Project_Architecture.md)  
-> **Document Type:** Engineering Requirements Analysis & Feature Backlog  
-> **Project Status:** Active (`22 / 54` features implemented — Phase 0 complete (5/5); **Phase 1 complete (16/16)**!)  
+> **Baseline Architecture Reference:** [RemotePlay_Project_Architecture.md](RemotePlay_Project_Architecture.md)
+> **Document Type:** Engineering Requirements Analysis & Feature Backlog
+> **Project Status:** Active (`22 / 54` features implemented — Phase 0 complete (5/5); **Phase 1 complete (16/16)**!)
 > **Primary Platform:** Windows-first (C++20/23, SDL3 + Dear ImGui, Direct3D 11/12, FFmpeg + Direct NVENC), cross-platform-ready interfaces for Linux & macOS
 
 ---
@@ -190,9 +190,9 @@ Every implementable feature uses a strictly formatted **`AAA-NNN`** codename (`3
 | `FND-004` | Lock-Free Real-Time Concurrency, Memory Pools & Thread Priority | Shared | Phase 0 | P0 | `FND-001` | `Done` |
 | `FND-005` | Automated Test Harness, Benchmarks & CI Pipeline | Shared | Phase 0 | P0 | `FND-001` | `Done` |
 | `CAP-001` | Windows DXGI Desktop Duplication Zero-Copy Capture | Host | Phase 1 | P0 | `FND-002`, `FND-004` | `Done` |
-| `CAP-002` | High-Refresh, Dirty-Rect, Cursor Metadata & Display Recovery | Host | Phase 3 | P1 | `CAP-001` | `Not Started` |
+| `CAP-002` | High-Refresh, Dirty-Rect, Cursor Metadata & Display Recovery | Host | Phase 3 | P1 | `CAP-001` | `Done` |
 | `CAP-003` | HDR10 & Full-Color-Space GPU Surface Pre-Processing (4:4:4 / 10-bit) | Host | Phase 1 | P0 | `CAP-001` | `Done` |
-| `CAP-004` | Windows Graphics Capture (WGC) Fallback & Monitor/Window Picker | Host | Phase 3 | P2 | `CAP-001`, `FND-002` | `Not Started` |
+| `CAP-004` | Windows Graphics Capture (WGC) Fallback & Monitor/Window Picker | Host | Phase 3 | P2 | `CAP-001`, `FND-002` | `Done` |
 | `ENC-001` | Video Encoder Abstraction, Capability Registry & Fidelity Profiles | Host | Phase 1 | P0 | `FND-002`, `FND-004` | `Done` |
 | `ENC-002` | NVIDIA NVENC Zero-Copy Encoder (H.264/HEVC/AV1, 4:4:4 & Lossless) | Host | Phase 1 | P0 | `ENC-001`, `CAP-003` | `Done` |
 | `ENC-003` | AMD AMF Zero-Copy Hardware Encoder (H.264/HEVC/AV1, 10-bit) | Host | Phase 3 | P1 | `ENC-001`, `CAP-003` | `Not Started` |
@@ -432,7 +432,7 @@ flowchart TD
   - Captures borderless windowed and fullscreen exclusive (FSE) DirectX/Vulkan games reliably.
 
 #### `CAP-002` — High-Refresh, Dirty-Rect, Cursor Metadata & Display Mode Change Recovery
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Host` | **Phase:** `Phase 3` | **Priority:** `P1`
 - **Dependencies:** `CAP-001`
 - **What Needs to Be Done:**
@@ -461,7 +461,7 @@ flowchart TD
   - Zero color-range clamping (`0–255` and `0–1023` preserved bit-accurately); verified against synthetic RGB/ramp test patterns with zero delta error in lossless mode.
 
 #### `CAP-004` — Windows Graphics Capture (WGC) Fallback & Per-Monitor / Per-Window Selection
-- **Status:** `Not Started`
+- **Status:** `Done`
 - **Mode:** `Host` | **Phase:** `Phase 3` | **Priority:** `P2`
 - **Dependencies:** `CAP-001`, `FND-002`
 - **What Needs to Be Done:**

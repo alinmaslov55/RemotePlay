@@ -54,6 +54,7 @@ public:
     void updateKillSwitchChord(std::string chord) override;
     void setEmergencyKillAlertCallback(EmergencyKillAlertCallback cb) override;
     void setIncomingApprovalCallback(IncomingApprovalCallback cb) override;
+    [[nodiscard]] core::Status switchCaptureTarget(const CaptureTargetSelection& target) override;
     [[nodiscard]] std::shared_ptr<security::PermissionManager> permissionManager() const noexcept;
 
     [[nodiscard]] std::string tlsFingerprintSha256() const;

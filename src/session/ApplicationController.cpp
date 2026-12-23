@@ -350,6 +350,21 @@ void ApplicationController::setAllowUnattendedTrusted(bool allow) {
     }
 }
 
+core::Status
+ApplicationController::switchHostCaptureTarget(const host::CaptureTargetSelection& target) {
+    std::scoped_lock lock(mutex_);
+    appConfig_.host.captureMonitorIndex = target.monitorIndex;
+    if (target.backend == media::VideoCaptureBackend::WindowsGraphicsCapture) {
+        appConfig_.host.preferWgcCapture = true;
+    } else if (target.backend == media::VideoCaptureBackend::DxgiDesktopDuplication) {
+        appConfig_.host.preferWgcCapture = false;
+    }
+    if (!hostEngine_) {
+        return {};
+    }
+    return hostEngine_->switchCaptureTarget(target);
+}
+
 host::HostRuntimeSnapshot ApplicationController::hostRuntimeSnapshot() const {
     std::scoped_lock lock(mutex_);
     if (!hostEngine_) {

@@ -26,7 +26,11 @@ core::Status LiveHostEngine::start(const HostStartOptions& options) {
                                : options.localDeviceId;
     sessCfg.hostDeviceName = options.config.deviceName;
     sessCfg.qualityPolicy = options.config.quality;
-    sessCfg.monitorIndex = 0U;
+    sessCfg.monitorIndex = options.config.host.captureMonitorIndex;
+    sessCfg.captureBackend = options.config.host.preferWgcCapture
+                                 ? media::VideoCaptureBackend::WindowsGraphicsCapture
+                                 : media::VideoCaptureBackend::Auto;
+    sessCfg.excludeSelfWindows = options.config.host.excludeSelfFromCapture;
     sessCfg.maxBandwidthKbps = options.config.video.bitrateKbps;
     sessCfg.signalingListenPort = config_.signalingListenPort;
     sessCfg.enableLanDiscovery = config_.enableLanDiscovery;
@@ -176,6 +180,9 @@ HostRuntimeSnapshot LiveHostEngine::runtimeSnapshot() const {
         snap.audioFramesSent = st.audioFramesSent;
         snap.inputPacketsDroppedByPermission = st.inputPacketsDroppedByPermission;
         snap.droppedFrames = st.mailboxDroppedFrames;
+        snap.activeCaptureBackend = st.activeCaptureBackend;
+        snap.activeMonitorIndex = st.activeMonitorIndex;
+        snap.lastCaptureSwitchMs = st.lastCaptureSwitchMs;
     }
     if (config_.pairingCodeManager) {
         if (auto info = config_.pairingCodeManager->activeCodeInfo(); info.has_value()) {
@@ -190,6 +197,14 @@ HostRuntimeSnapshot LiveHostEngine::runtimeSnapshot() const {
 std::string LiveHostEngine::tlsFingerprintSha256() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return session_ ? session_->tlsFingerprintSha256() : std::string{};
+}
+
+core::Status LiveHostEngine::switchCaptureTarget(const CaptureTargetSelection& target) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!session_) {
+        return core::makeError(core::ErrorCode::InvalidState, "LiveHostEngine is not running");
+    }
+    return session_->switchCaptureTarget(target);
 }
 
 void LiveHostEngine::setActivePermissions(core::PermissionFlags flags) {

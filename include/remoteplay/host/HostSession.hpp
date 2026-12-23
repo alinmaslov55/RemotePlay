@@ -126,9 +126,21 @@ struct HostSessionConfig {
     std::uint32_t incomingApprovalTimeoutMs{30000U};
     bool gameFocusGuard{false};
     std::uint32_t targetGameProcessId{0U};
+    media::VideoCaptureBackend captureBackend{media::VideoCaptureBackend::Auto};
+    core::NativeWindowHandle targetWindow{};
+    bool disableCaptureBorder{true};
+    bool excludeSelfWindows{true};
     bool skipStaticFrames{true};
     std::uint32_t vfrHeartbeatIntervalUs{0U};
     std::uint32_t captureRecoveryTimeoutMs{180U};
+};
+
+/// Dynamic mid-session capture target selection (monitor index or single application window).
+struct CaptureTargetSelection {
+    media::VideoCaptureBackend backend{media::VideoCaptureBackend::Auto};
+    std::uint32_t monitorIndex{0U};
+    core::NativeWindowHandle targetWindow{};
+    std::optional<media::DisplayOutputInfo> displayOverride{};
 };
 
 struct HostSessionStats {
@@ -139,6 +151,11 @@ struct HostSessionStats {
     std::uint64_t staticFramesSkipped{0U};
     std::uint64_t captureRecoveries{0U};
     double lastCaptureRecoveryMs{0.0};
+    std::uint64_t captureTargetSwitchCount{0U};
+    double lastCaptureSwitchMs{0.0};
+    media::VideoCaptureBackend activeCaptureBackend{
+        media::VideoCaptureBackend::DxgiDesktopDuplication};
+    std::uint32_t activeMonitorIndex{0U};
     std::uint64_t encodedBytesTotal{0U};
     std::uint64_t audioFramesSent{0U};
     std::uint64_t videoFramesSuppressedByPermission{0U};
@@ -193,6 +210,10 @@ public:
     /// (Streaming -> Negotiating -> Streaming) without dropping the PeerConnection.
     [[nodiscard]] core::Status reconfigure(const core::QualityPolicy& newPolicy,
                                            std::optional<media::DisplayOutputInfo> newDisplay = {});
+
+    /// Dynamically switches active capture monitor or single application window mid-session
+    /// (< 250 ms target) without dropping the active PeerConnection.
+    [[nodiscard]] core::Status switchCaptureTarget(const CaptureTargetSelection& target);
 
     /// Triggers an immediate IDR keyframe on the active video encoder.
     void requestKeyframe() noexcept;

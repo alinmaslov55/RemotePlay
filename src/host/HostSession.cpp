@@ -11,6 +11,7 @@
 #include "remoteplay/media/AudioCaptureFactory.hpp"
 #include "remoteplay/media/AudioCodecFactory.hpp"
 #include "remoteplay/media/CaptureMetadataUtils.hpp"
+#include "remoteplay/media/CaptureTargets.hpp"
 #include "remoteplay/media/EncoderCapabilityRegistry.hpp"
 #include "remoteplay/media/VideoCaptureFactory.hpp"
 #include "remoteplay/media/VideoEncoderFactory.hpp"
@@ -79,6 +80,7 @@ struct HostSession::Impl {
         DeadPeer = 4,
         GuestRevoked = 5,
         CaptureDisplayChanged = 6,
+        CaptureTargetSwitched = 7,
     };
 
     struct ControlEvent {
@@ -86,6 +88,8 @@ struct HostSession::Impl {
         std::vector<std::byte> bytes{};
         core::QualityPolicy newPolicy{};
         std::optional<media::DisplayOutputInfo> newDisplay{};
+        CaptureTargetSelection captureTarget{};
+        std::int64_t switchRequestedAtUs{0};
         bool deviceRemoved{false};
         network::DeadPeerReason deadReason{network::DeadPeerReason::None};
         core::DeviceId revokedDeviceId{};
@@ -133,12 +137,19 @@ struct HostSession::Impl {
     network::MediaTransportSender mediaSender{};
     bool mediaSenderInitialized{false};
     bool captureInitialized{false};
+    bool videoCaptureCustom{false};
     bool cscInitialized{false};
     bool encoderInitialized{false};
     bool audioInitialized{false};
     bool audioEncoderInitialized{false};
     bool audioEncoderCustom{false};
     bool audioRunning{false};
+    std::optional<std::uint32_t> preferredEncoderAdapterIdx{};
+    media::VideoCaptureBackend activeCaptureBackend{
+        media::VideoCaptureBackend::DxgiDesktopDuplication};
+    std::atomic<std::int64_t> pendingSwitchStartUs{0};
+    std::atomic<std::uint64_t> captureTargetSwitchCount{0U};
+    std::atomic<std::int64_t> lastCaptureSwitchUs{0};
 
     // Pipeline workers & zero-copy Latest-Frame-Wins handoff
     core::TripleBufferMailbox<core::GpuVideoFrame> captureMailbox{};
@@ -370,9 +381,12 @@ struct HostSession::Impl {
         // 1. Capture init (idempotent across reconfigure)
         if (!captureInitialized && deps.videoCapture) {
             media::VideoCaptureConfig capCfg{};
+            capCfg.backend = activeCaptureBackend;
             capCfg.monitorIndex = config.monitorIndex;
+            capCfg.targetWindow = config.targetWindow;
             capCfg.captureCursorMetadata = true;
-            capCfg.excludeSelfWindows = true;
+            capCfg.disableCaptureBorder = config.disableCaptureBorder;
+            capCfg.excludeSelfWindows = config.excludeSelfWindows;
             capCfg.useInternalTextureRing = true;
             capCfg.skipStaticFrames = config.skipStaticFrames;
             capCfg.vfrHeartbeatIntervalUs = config.vfrHeartbeatIntervalUs;
@@ -990,6 +1004,17 @@ struct HostSession::Impl {
                     (void)stateMachine.transitionTo(protocol::SessionState::Streaming,
                                                     "Guest ACK ready; starting zero-copy stream");
                     startStreamingWorkers();
+                    const std::int64_t swStart =
+                        pendingSwitchStartUs.exchange(0, std::memory_order_acq_rel);
+                    if (swStart > 0) {
+                        const std::int64_t swUs =
+                            std::max<std::int64_t>(0, core::nowUs() - swStart);
+                        lastCaptureSwitchUs.store(swUs, std::memory_order_relaxed);
+                        captureTargetSwitchCount.fetch_add(1U, std::memory_order_relaxed);
+                        RP_LOG_INFO(core::LogCategory::Capture,
+                                    "Live capture target switch completed in {:.2f} ms (epoch={})",
+                                    static_cast<double>(swUs) / 1000.0, reconfigureEpoch);
+                    }
                 }
                 break;
             }
@@ -1094,6 +1119,115 @@ struct HostSession::Impl {
                 runNegotiationWithGuestCaps(*lastGuestCaps);
             } else {
                 startStreamingWorkers();
+            }
+            break;
+        }
+        case EventKind::CaptureTargetSwitched: {
+            const auto cur = stateMachine.currentState();
+            const bool wasStreaming = (cur == protocol::SessionState::Streaming);
+            if (wasStreaming) {
+                stopStreamingWorkers();
+            }
+
+            const auto& tgt = ev.captureTarget;
+            media::DisplayOutputInfo nextDisp{};
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                nextDisp = activeDisplay;
+                config.monitorIndex = tgt.monitorIndex;
+                config.targetWindow = tgt.targetWindow;
+                config.captureBackend = tgt.backend;
+            }
+
+            if (tgt.displayOverride.has_value()) {
+                nextDisp = *tgt.displayOverride;
+            } else if (tgt.targetWindow.valid()) {
+                if (auto winDisp = media::resolveDisplayForWindow(tgt.targetWindow);
+                    winDisp.has_value()) {
+                    nextDisp = *winDisp;
+                }
+                std::uint32_t winW = 0U;
+                std::uint32_t winH = 0U;
+                if (media::queryWindowCaptureSize(tgt.targetWindow, winW, winH)) {
+                    nextDisp.width = winW;
+                    nextDisp.height = winH;
+                }
+            } else if (deps.gpuContext) {
+                if (auto allDisp = deps.gpuContext->enumerateDisplays();
+                    allDisp.has_value() && !allDisp->empty()) {
+                    const std::size_t idx =
+                        (tgt.monitorIndex < allDisp->size()) ? tgt.monitorIndex : 0U;
+                    nextDisp = (*allDisp)[idx];
+                }
+            }
+
+            const bool hybridOptimus = preferredEncoderAdapterIdx.has_value() &&
+                                       (nextDisp.adapterIndex != *preferredEncoderAdapterIdx) &&
+                                       media::isWindowsGraphicsCaptureSupported();
+            const media::VideoCaptureBackend nextBackend =
+                (tgt.targetWindow.valid() ||
+                 tgt.backend == media::VideoCaptureBackend::WindowsGraphicsCapture ||
+                 (tgt.backend == media::VideoCaptureBackend::Auto && hybridOptimus))
+                    ? media::VideoCaptureBackend::WindowsGraphicsCapture
+                    : media::VideoCaptureBackend::DxgiDesktopDuplication;
+
+            if (!videoCaptureCustom && deps.gpuContext) {
+                const bool needAdapterSwitch =
+                    (nextBackend == media::VideoCaptureBackend::DxgiDesktopDuplication) &&
+                    (deps.gpuContext->activeDisplay().adapterIndex != nextDisp.adapterIndex);
+                if (needAdapterSwitch) {
+                    if (deps.videoCapture) {
+                        deps.videoCapture->shutdown();
+                        captureInitialized = false;
+                    }
+                    if (deps.colorProcessor) {
+                        deps.colorProcessor->shutdown();
+                        cscInitialized = false;
+                    }
+                    if (deps.videoEncoder) {
+                        deps.videoEncoder->shutdown();
+                        encoderInitialized = false;
+                    }
+                    (void)deps.gpuContext->initializeForMonitor(nextDisp.monitorIndex);
+                }
+
+                if (nextBackend != activeCaptureBackend || !deps.videoCapture) {
+                    if (deps.videoCapture) {
+                        deps.videoCapture->shutdown();
+                    }
+                    deps.videoCapture = media::createPlatformVideoCapture(nextBackend);
+                } else if (deps.videoCapture) {
+                    deps.videoCapture->shutdown();
+                }
+                captureInitialized = false;
+            } else if (deps.videoCapture) {
+                deps.videoCapture->shutdown();
+                captureInitialized = false;
+            }
+
+            activeCaptureBackend = nextBackend;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                activeDisplay = nextDisp;
+            }
+
+            if (wasStreaming && lastGuestCaps.has_value()) {
+                pendingSwitchStartUs.store(ev.switchRequestedAtUs > 0 ? ev.switchRequestedAtUs
+                                                                      : core::nowUs(),
+                                           std::memory_order_release);
+                (void)stateMachine.transitionTo(protocol::SessionState::Negotiating,
+                                                "Host switched capture monitor/window");
+                runNegotiationWithGuestCaps(*lastGuestCaps);
+            } else {
+                const std::int64_t swUs =
+                    (ev.switchRequestedAtUs > 0)
+                        ? std::max<std::int64_t>(0, core::nowUs() - ev.switchRequestedAtUs)
+                        : 0;
+                lastCaptureSwitchUs.store(swUs, std::memory_order_relaxed);
+                captureTargetSwitchCount.fetch_add(1U, std::memory_order_relaxed);
+                if (wasStreaming) {
+                    startStreamingWorkers();
+                }
             }
             break;
         }
@@ -1587,29 +1721,10 @@ core::Status HostSession::start(const HostSessionConfig& config, HostSessionDepe
     }
     impl_->deps = std::move(deps);
     impl_->audioEncoderCustom = (impl_->deps.audioEncoder != nullptr);
+    impl_->videoCaptureCustom = (impl_->deps.videoCapture != nullptr);
 
-    // Populate platform defaults when injectable mocks were not provided
-    if (!impl_->deps.displayOverride.has_value() && !impl_->deps.gpuContext) {
-        impl_->deps.gpuContext = media::createPlatformGpuContext();
-        if (impl_->deps.gpuContext) {
-            if (auto st = impl_->deps.gpuContext->initializeForMonitor(config.monitorIndex);
-                !st.has_value()) {
-                impl_->teardownAll();
-                return st;
-            }
-        }
-    }
-
-    if (impl_->deps.displayOverride.has_value()) {
-        impl_->activeDisplay = *impl_->deps.displayOverride;
-    } else if (impl_->deps.gpuContext && impl_->deps.gpuContext->isInitialized()) {
-        impl_->activeDisplay = impl_->deps.gpuContext->activeDisplay();
-    } else {
-        impl_->activeDisplay.width = 1920U;
-        impl_->activeDisplay.height = 1080U;
-        impl_->activeDisplay.colorSpace = core::ColorSpaceInfo::sdrBt709Full444();
-    }
-
+    // 1. Probe hardware encoders first so Optimus/hybrid-GPU topologies can bind WGC + CSC +
+    //    NVENC directly onto the single discrete encoder GPU with zero cross-adapter copies.
     if (impl_->deps.encoderCapabilitiesOverride.has_value()) {
         impl_->encoderCaps = *impl_->deps.encoderCapabilitiesOverride;
     } else if (impl_->deps.videoEncoder) {
@@ -1620,6 +1735,7 @@ core::Status HostSession::start(const HostSessionConfig& config, HostSessionDepe
         if (probed.has_value()) {
             if (const auto* best = reg.selectBestHardwareEncoder()) {
                 impl_->encoderCaps = best->capabilities;
+                impl_->preferredEncoderAdapterIdx = best->adapterIndex;
                 if (!impl_->deps.videoEncoder) {
                     impl_->deps.videoEncoder = media::createPlatformVideoEncoder(best->vendor);
                 }
@@ -1627,9 +1743,90 @@ core::Status HostSession::start(const HostSessionConfig& config, HostSessionDepe
         }
     }
 
+    // 2. Initialize authoritative Host GpuContext and choose DXGI vs WGC capture backend.
+    if (!impl_->deps.displayOverride.has_value() && !impl_->deps.gpuContext) {
+        impl_->deps.gpuContext = media::createPlatformGpuContext();
+        if (impl_->deps.gpuContext) {
+            media::DisplayOutputInfo targetDisp{};
+            bool haveTargetDisp = false;
+            if (auto dispRes = impl_->deps.gpuContext->enumerateDisplays();
+                dispRes.has_value() && !dispRes->empty()) {
+                const std::size_t idx =
+                    (config.monitorIndex < dispRes->size()) ? config.monitorIndex : 0U;
+                targetDisp = (*dispRes)[idx];
+                haveTargetDisp = true;
+            }
+
+            const bool hybridOptimus =
+                haveTargetDisp && impl_->preferredEncoderAdapterIdx.has_value() &&
+                (targetDisp.adapterIndex != *impl_->preferredEncoderAdapterIdx) &&
+                media::isWindowsGraphicsCaptureSupported();
+            const bool useWgc =
+                config.targetWindow.valid() ||
+                config.captureBackend == media::VideoCaptureBackend::WindowsGraphicsCapture ||
+                (config.captureBackend == media::VideoCaptureBackend::Auto && hybridOptimus);
+
+            if (useWgc && media::isWindowsGraphicsCaptureSupported()) {
+                const std::uint32_t targetAdapter = impl_->preferredEncoderAdapterIdx.value_or(
+                    haveTargetDisp ? targetDisp.adapterIndex : 0U);
+                if (auto st = impl_->deps.gpuContext->initializeForAdapter(targetAdapter);
+                    !st.has_value()) {
+                    impl_->teardownAll();
+                    return st;
+                }
+                impl_->activeCaptureBackend = media::VideoCaptureBackend::WindowsGraphicsCapture;
+                if (config.targetWindow.valid()) {
+                    if (auto winDisp = media::resolveDisplayForWindow(config.targetWindow);
+                        winDisp.has_value()) {
+                        targetDisp = *winDisp;
+                        haveTargetDisp = true;
+                    }
+                    std::uint32_t winW = 0U;
+                    std::uint32_t winH = 0U;
+                    if (media::queryWindowCaptureSize(config.targetWindow, winW, winH)) {
+                        targetDisp.width = winW;
+                        targetDisp.height = winH;
+                    }
+                }
+                if (haveTargetDisp) {
+                    impl_->activeDisplay = targetDisp;
+                }
+                RP_LOG_INFO(core::LogCategory::Capture,
+                            "CAP-004 WGC zero-copy capture selected (hybrid_optimus={}, "
+                            "target={}, gpu_adapter='{}', {}x{})",
+                            hybridOptimus, config.targetWindow.valid() ? "window" : "monitor",
+                            impl_->deps.gpuContext->activeDisplay().adapterName,
+                            impl_->activeDisplay.width, impl_->activeDisplay.height);
+            } else {
+                const std::uint32_t monIdx =
+                    haveTargetDisp ? targetDisp.monitorIndex : config.monitorIndex;
+                if (auto st = impl_->deps.gpuContext->initializeForMonitor(monIdx);
+                    !st.has_value()) {
+                    impl_->teardownAll();
+                    return st;
+                }
+                impl_->activeCaptureBackend = media::VideoCaptureBackend::DxgiDesktopDuplication;
+                impl_->activeDisplay = impl_->deps.gpuContext->activeDisplay();
+            }
+        }
+    } else if (impl_->deps.displayOverride.has_value()) {
+        impl_->activeDisplay = *impl_->deps.displayOverride;
+        impl_->activeCaptureBackend =
+            (config.targetWindow.valid() ||
+             config.captureBackend == media::VideoCaptureBackend::WindowsGraphicsCapture)
+                ? media::VideoCaptureBackend::WindowsGraphicsCapture
+                : media::VideoCaptureBackend::DxgiDesktopDuplication;
+    } else if (impl_->deps.gpuContext && impl_->deps.gpuContext->isInitialized()) {
+        impl_->activeDisplay = impl_->deps.gpuContext->activeDisplay();
+    } else {
+        impl_->activeDisplay.width = 1920U;
+        impl_->activeDisplay.height = 1080U;
+        impl_->activeDisplay.colorSpace = core::ColorSpaceInfo::sdrBt709Full444();
+    }
+
     if (!impl_->deps.videoCapture && impl_->deps.gpuContext &&
         impl_->deps.gpuContext->isInitialized()) {
-        impl_->deps.videoCapture = media::createPlatformVideoCapture();
+        impl_->deps.videoCapture = media::createPlatformVideoCapture(impl_->activeCaptureBackend);
     }
     if (!impl_->deps.colorProcessor && impl_->deps.gpuContext &&
         impl_->deps.gpuContext->isInitialized()) {
@@ -1761,6 +1958,20 @@ core::Status HostSession::reconfigure(const core::QualityPolicy& newPolicy,
     ev.kind = Impl::EventKind::UserReconfigure;
     ev.newPolicy = newPolicy;
     ev.newDisplay = std::move(newDisplay);
+    impl_->enqueueEvent(std::move(ev));
+    return {};
+}
+
+core::Status HostSession::switchCaptureTarget(const CaptureTargetSelection& target) {
+    const auto cur = impl_->stateMachine.currentState();
+    if (cur == protocol::SessionState::Idle || cur == protocol::SessionState::Terminated) {
+        return core::makeError(core::ErrorCode::InvalidState,
+                               "HostSession::switchCaptureTarget requires active HostSession");
+    }
+    Impl::ControlEvent ev{};
+    ev.kind = Impl::EventKind::CaptureTargetSwitched;
+    ev.captureTarget = target;
+    ev.switchRequestedAtUs = core::nowUs();
     impl_->enqueueEvent(std::move(ev));
     return {};
 }
@@ -1902,6 +2113,11 @@ HostSessionStats HostSession::stats() const {
             static_cast<double>(impl_->lastCaptureRecoveryUs.load(std::memory_order_relaxed)) /
             1000.0;
     }
+    s.captureTargetSwitchCount = impl_->captureTargetSwitchCount.load(std::memory_order_relaxed);
+    s.lastCaptureSwitchMs =
+        static_cast<double>(impl_->lastCaptureSwitchUs.load(std::memory_order_relaxed)) / 1000.0;
+    s.activeCaptureBackend = impl_->activeCaptureBackend;
+    s.activeMonitorIndex = impl_->config.monitorIndex;
     s.encodedBytesTotal = impl_->encodedBytesTotal.load(std::memory_order_relaxed);
     s.audioFramesSent = impl_->audioFramesSent.load(std::memory_order_relaxed);
     s.videoFramesSuppressedByPermission =

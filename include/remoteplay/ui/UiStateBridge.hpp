@@ -57,6 +57,28 @@ struct UiSavedHostEntry {
     std::string tlsFingerprintSha256{};
 };
 
+/// Immutable UI projection of an attached physical monitor selectable for Host capture.
+struct UiMonitorEntry {
+    std::uint32_t monitorIndex{0U};
+    std::string monitorName{};
+    std::string adapterName{};
+    std::uint32_t width{0U};
+    std::uint32_t height{0U};
+    std::uint32_t refreshRateHz{60U};
+    bool hdrEnabled{false};
+    bool isPrimary{false};
+};
+
+/// Immutable UI projection of an application window selectable for WGC single-window capture.
+struct UiWindowEntry {
+    core::NativeWindowHandle handle{};
+    std::uint32_t processId{0U};
+    std::string title{};
+    std::string processName{};
+    std::uint32_t width{0U};
+    std::uint32_t height{0U};
+};
+
 /// Plain-data snapshot published wait-free from session/controller threads into the UI thread.
 /// UI rendering reads strictly from this snapshot and never blocks capture/encode/input threads.
 struct UiStateSnapshot {
@@ -94,6 +116,13 @@ struct UiStateSnapshot {
     std::uint32_t hostActivePermissionsMask{0U};
     std::optional<UiPendingApprovalEntry> pendingApproval{};
     std::vector<UiTrustedDeviceEntry> trustedDevices{};
+    std::vector<UiMonitorEntry> hostMonitors{};
+    std::vector<UiWindowEntry> hostWindows{};
+    std::uint32_t hostActiveMonitorIndex{0U};
+    core::NativeWindowHandle hostActiveWindowHandle{};
+    media::VideoCaptureBackend hostActiveCaptureBackend{
+        media::VideoCaptureBackend::DxgiDesktopDuplication};
+    double hostLastCaptureSwitchMs{0.0};
 
     // Guest Mode fields
     std::vector<UiDiscoveredHostEntry> discoveredHosts{};
@@ -143,6 +172,8 @@ enum class UiCommandKind : std::uint8_t {
     ResumeRemoteInput,
     TerminateAllSessions,
     SaveSettings,
+    SelectCaptureTarget,
+    RefreshCaptureTargets,
     ShowMainWindow,
     HideToTray,
     QuitApplication,
@@ -160,6 +191,9 @@ struct UiCommand {
     core::AppConfig updatedConfig{};
     std::uint32_t permissionMask{0U};
     std::uint64_t requestId{0U};
+    std::uint32_t monitorIndex{0U};
+    core::NativeWindowHandle targetWindow{};
+    media::VideoCaptureBackend captureBackend{media::VideoCaptureBackend::Auto};
     ViewportDisplayMode viewportMode{ViewportDisplayMode::Windowed};
     bool minimizeToTrayOnClose{true};
     bool flag{false};

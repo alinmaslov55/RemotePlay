@@ -5,6 +5,8 @@
 #include "remoteplay/core/Logging.hpp"
 #include "remoteplay/core/Version.hpp"
 #include "remoteplay/guest/GuestSession.hpp"
+#include "remoteplay/media/CaptureTargets.hpp"
+#include "remoteplay/media/GpuContext.hpp"
 #include "remoteplay/network/LanDiscovery.hpp"
 #include "remoteplay/ui/GuestStreamViewport.hpp"
 #include "remoteplay/ui/UnifiedAppShell.hpp"
@@ -146,6 +148,11 @@ struct LiveUiCoordinator {
     std::atomic<std::uint32_t> latestGuestPermissionsMask{
         core::PermissionFlags::spectatorOnly().raw()};
 
+    // Host capture source cache (refreshed on Host mode entry & RefreshCaptureTargets)
+    std::vector<UiMonitorEntry> cachedMonitors{};
+    std::vector<UiWindowEntry> cachedWindows{};
+    core::NativeWindowHandle activeCaptureWindow{};
+
     // Live FPS & bitrate calculation for Host / Guest telemetry
     std::int64_t lastStatsSampleUs{0};
     std::uint64_t lastHostEncodedFrames{0U};
@@ -237,14 +244,55 @@ struct LiveUiCoordinator {
         discoveredHosts.clear();
     }
 
+    void refreshCaptureTargets() {
+        cachedMonitors.clear();
+        if (auto ctx = media::createPlatformGpuContext()) {
+            if (auto displays = ctx->enumerateDisplays(); displays.has_value()) {
+                for (const auto& d : *displays) {
+                    const std::uint32_t hz =
+                        (d.refreshRateDen > 0U) ? (d.refreshRateNum / d.refreshRateDen) : 60U;
+                    cachedMonitors.push_back(UiMonitorEntry{
+                        .monitorIndex = d.monitorIndex,
+                        .monitorName = d.monitorName,
+                        .adapterName = d.adapterName,
+                        .width = d.width,
+                        .height = d.height,
+                        .refreshRateHz = hz,
+                        .hdrEnabled = d.colorSpace.hdr.enabled,
+                        .isPrimary = d.isPrimary,
+                    });
+                }
+            }
+        }
+        cachedWindows.clear();
+        for (const auto& w : media::enumerateCapturableWindows(true)) {
+            cachedWindows.push_back(UiWindowEntry{
+                .handle = w.handle,
+                .processId = w.processId,
+                .title = w.title,
+                .processName = w.processName,
+                .width = w.width,
+                .height = w.height,
+            });
+        }
+        snapshotDirty.store(true, std::memory_order_release);
+    }
+
     void syncDiscoveryForMode(session::AppMode mode) {
         if (mode == session::AppMode::Guest) {
+            shell.setExcludeFromCapture(false);
             if (!lanBrowserActive) {
                 startLanBrowser();
             }
         } else {
             stopGuestStream(false, {});
             stopLanBrowser();
+            if (mode == session::AppMode::Host) {
+                shell.setExcludeFromCapture(controller.appConfig().host.excludeSelfFromCapture);
+                refreshCaptureTargets();
+            } else {
+                shell.setExcludeFromCapture(false);
+            }
         }
     }
 
@@ -657,6 +705,12 @@ struct LiveUiCoordinator {
             snap.fps = liveFps;
             snap.killSwitchArmed = hostSnap.running;
             snap.emergencyInputKilled = hostSnap.emergencyInputKilled;
+            snap.hostMonitors = cachedMonitors;
+            snap.hostWindows = cachedWindows;
+            snap.hostActiveMonitorIndex = hostSnap.activeMonitorIndex;
+            snap.hostActiveWindowHandle = activeCaptureWindow;
+            snap.hostActiveCaptureBackend = hostSnap.activeCaptureBackend;
+            snap.hostLastCaptureSwitchMs = hostSnap.lastCaptureSwitchMs;
             if (approvalSync) {
                 std::lock_guard<std::mutex> lock(approvalSync->mutex);
                 snap.pendingApproval = approvalSync->pending;
@@ -953,6 +1007,9 @@ struct LiveUiCoordinator {
             minimizeToTray = cmd.minimizeToTrayOnClose;
             controller.updateHostKillSwitchChord(cmd.updatedConfig.host.killSwitchChord);
             controller.updateAppConfig(cmd.updatedConfig);
+            if (controller.currentMode() == session::AppMode::Host) {
+                shell.setExcludeFromCapture(cmd.updatedConfig.host.excludeSelfFromCapture);
+            }
             if (!context.configPath.empty()) {
                 if (auto st = core::saveConfigAtomic(context.configPath, cmd.updatedConfig);
                     !st.has_value()) {
@@ -961,6 +1018,28 @@ struct LiveUiCoordinator {
                 } else {
                     banner = "Settings saved atomically.";
                 }
+            }
+            break;
+        }
+        case UiCommandKind::RefreshCaptureTargets: {
+            refreshCaptureTargets();
+            banner = "Refreshed monitors and capturable application windows.";
+            break;
+        }
+        case UiCommandKind::SelectCaptureTarget: {
+            host::CaptureTargetSelection sel{};
+            sel.backend = cmd.captureBackend;
+            sel.monitorIndex = cmd.monitorIndex;
+            sel.targetWindow = cmd.targetWindow;
+            activeCaptureWindow = cmd.targetWindow;
+            if (auto st = controller.switchHostCaptureTarget(sel); !st.has_value()) {
+                banner = "Capture target switch failed: " + st.error().message;
+                bannerError = true;
+            } else {
+                banner = cmd.targetWindow.valid()
+                             ? "Switched Host capture to selected application window (WGC)."
+                             : ("Switched Host capture to Monitor " +
+                                std::to_string(cmd.monitorIndex) + ".");
             }
             break;
         }
