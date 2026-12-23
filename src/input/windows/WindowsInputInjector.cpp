@@ -139,7 +139,8 @@ WindowsInputInjector::WindowsInputInjector(InputInjectorConfig config)
 
 WindowsInputInjector::~WindowsInputInjector() {
     releaseAllRemoteInputs();
-    closePipe();
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    closePipeLocked();
 }
 
 void WindowsInputInjector::syncDesktopIfNeeded() noexcept {
@@ -154,7 +155,7 @@ void WindowsInputInjector::syncDesktopIfNeeded() noexcept {
     }
 }
 
-void WindowsInputInjector::closePipe() noexcept {
+void WindowsInputInjector::closePipeLocked() noexcept {
     if (pipeHandle_ != nullptr && pipeHandle_ != INVALID_HANDLE_VALUE) {
         ::CloseHandle(static_cast<HANDLE>(pipeHandle_));
     }
@@ -162,7 +163,7 @@ void WindowsInputInjector::closePipe() noexcept {
     pipeConnected_.store(false, std::memory_order_release);
 }
 
-void WindowsInputInjector::tryReconnectPipe() noexcept {
+void WindowsInputInjector::tryReconnectPipeLocked() noexcept {
     if (!config_.tryElevationServicePipe || config_.forceDirectSendInputOnly) {
         return;
     }
@@ -190,8 +191,8 @@ void WindowsInputInjector::tryReconnectPipe() noexcept {
     pipeConnected_.store(true, std::memory_order_release);
 }
 
-core::Status WindowsInputInjector::trySendViaPipe(const protocol::InputWirePacket& packet) {
-    tryReconnectPipe();
+core::Status WindowsInputInjector::trySendViaPipeLocked(const protocol::InputWirePacket& packet) {
+    tryReconnectPipeLocked();
     if (pipeHandle_ == nullptr || pipeHandle_ == INVALID_HANDLE_VALUE) {
         return core::makeError(core::ErrorCode::NotInitialized,
                                "Elevation service pipe not connected");
@@ -217,7 +218,7 @@ core::Status WindowsInputInjector::trySendViaPipe(const protocol::InputWirePacke
     if (::WriteFile(static_cast<HANDLE>(pipeHandle_), frame.data(), static_cast<DWORD>(frameLen),
                     &written, nullptr) == FALSE ||
         written != frameLen) {
-        closePipe();
+        closePipeLocked();
         return core::makeError(core::ErrorCode::NetworkError,
                                "Elevation service pipe WriteFile failed");
     }
@@ -227,6 +228,12 @@ core::Status WindowsInputInjector::trySendViaPipe(const protocol::InputWirePacke
 }
 
 core::Status WindowsInputInjector::injectWirePacketDirect(const protocol::InputWirePacket& packet) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    return injectWirePacketDirectLocked(packet);
+}
+
+core::Status
+WindowsInputInjector::injectWirePacketDirectLocked(const protocol::InputWirePacket& packet) {
     syncDesktopIfNeeded();
 
     std::array<INPUT, 2> inputs{};
@@ -303,6 +310,8 @@ core::Status WindowsInputInjector::dispatchPacket(const protocol::InputWirePacke
                                "Remote input halted by emergency kill switch");
     }
 
+    std::lock_guard<std::mutex> lock(stateMutex_);
+
     // Keep held-key tracking in sync regardless of direct vs pipe transport
     if (const auto* k = std::get_if<protocol::KeyEventMessage>(&packet)) {
         heldKeys_.set(k->scancode, k->isExtended(), k->isDown());
@@ -316,19 +325,19 @@ core::Status WindowsInputInjector::dispatchPacket(const protocol::InputWirePacke
     }
 
     if (!config_.forceDirectSendInputOnly && config_.tryElevationServicePipe) {
-        tryReconnectPipe();
+        tryReconnectPipeLocked();
         if (pipeHandle_ != nullptr && pipeHandle_ != INVALID_HANDLE_VALUE) {
-            if (trySendViaPipe(packet).has_value()) {
+            if (trySendViaPipeLocked(packet).has_value()) {
                 return {};
             }
         }
     }
 
-    auto st = injectWirePacketDirect(packet);
+    auto st = injectWirePacketDirectLocked(packet);
     if (!st.has_value() && st.error().code == core::ErrorCode::PermissionDenied &&
         !config_.forceDirectSendInputOnly && config_.tryElevationServicePipe) {
         lastPipeAttemptUs_ = 0; // UIPI denied -> probe elevation service immediately
-        if (trySendViaPipe(packet).has_value()) {
+        if (trySendViaPipeLocked(packet).has_value()) {
             return {};
         }
     }
@@ -382,6 +391,7 @@ core::Status WindowsInputInjector::mouseWheel(std::int16_t deltaX, std::int16_t 
 }
 
 void WindowsInputInjector::releaseAllRemoteInputs() noexcept {
+    std::lock_guard<std::mutex> lock(stateMutex_);
     if (pipeHandle_ != nullptr && pipeHandle_ != INVALID_HANDLE_VALUE) {
         std::array<std::byte, protocol::kElevationPipeHeaderBytes> frame{};
         const std::size_t n = protocol::serializeElevationPipeFrame(
@@ -389,7 +399,7 @@ void WindowsInputInjector::releaseAllRemoteInputs() noexcept {
         DWORD written = 0;
         if (n > 0U && ::WriteFile(static_cast<HANDLE>(pipeHandle_), frame.data(),
                                   static_cast<DWORD>(n), &written, nullptr) == FALSE) {
-            closePipe();
+            closePipeLocked();
         }
     }
 

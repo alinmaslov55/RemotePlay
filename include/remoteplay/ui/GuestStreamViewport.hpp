@@ -139,6 +139,9 @@ public:
     /// Updates live HUD telemetry/status strings displayed inside the same-pass ImGui overlay.
     void setHudInfo(const GuestViewportHudInfo& info);
 
+    /// Reveals and focuses a viewport initialized with `startHidden = true` once streaming is live.
+    void show() noexcept;
+
     /// Switches seamlessly between Windowed, Borderless Fullscreen (zero-copy DirectFlip), and
     /// Exclusive Fullscreen (DXGI SetFullscreenState).
     [[nodiscard]] core::Status setDisplayMode(ViewportDisplayMode mode);

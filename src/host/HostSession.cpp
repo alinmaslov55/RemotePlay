@@ -106,6 +106,7 @@ struct HostSession::Impl {
     std::int64_t sessionStartedAtUs{0};
     std::atomic<bool> allowUnattendedTrusted{false};
     std::atomic<std::uint64_t> nextApprovalReqId{1U};
+    std::atomic<bool> offerNegotiationActive{false};
     std::uint64_t revocationListenerId{0U};
     std::uint64_t permissionListenerId{0U};
 
@@ -991,10 +992,55 @@ struct HostSession::Impl {
             pinnedGuestDtlsFp = trustRes->dtlsFingerprintSha256;
             guestVisualFp = trustRes->visualFingerprint;
             guestTrusted = true;
-            deps.trustedDeviceStore->recordConnected(offer.guestDeviceId);
         } else if (offer.offerSdp.fingerprint.has_value()) {
             guestVisualFp = offer.offerSdp.fingerprint->value;
         }
+
+        auto isHostBusyForOffer = [&](const core::DeviceId& incomingId,
+                                      bool& outSameGuestReconnect) noexcept -> bool {
+            outSameGuestReconnect = false;
+            const auto st = stateMachine.currentState();
+            if (st == protocol::SessionState::DiscoveringOrSignaling ||
+                st == protocol::SessionState::Reconnecting) {
+                return false;
+            }
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                outSameGuestReconnect = activeGuestDeviceId.has_value() && !incomingId.isZero() &&
+                                        (*activeGuestDeviceId == incomingId);
+            }
+            if (outSameGuestReconnect) {
+                return false;
+            }
+            return (st == protocol::SessionState::Streaming ||
+                    st == protocol::SessionState::Negotiating ||
+                    st == protocol::SessionState::Handshaking);
+        };
+
+        // Check active-session busy state BEFORE popping an interactive Host approval modal so
+        // a second Guest cannot interrupt an active stream with a doomed prompt.
+        bool sameGuestReconnect = false;
+        if (isHostBusyForOffer(offer.guestDeviceId, sameGuestReconnect)) {
+            ans.accepted = false;
+            ans.rejectReason = "Host is busy with another active Guest session";
+            return ans;
+        }
+
+        // Serialize concurrent incoming LAN offers so two simultaneous Guests cannot overwrite
+        // the Host approval prompt or race on stateMachine transitions.
+        bool expectedOffer = false;
+        if (!offerNegotiationActive.compare_exchange_strong(expectedOffer, true,
+                                                            std::memory_order_acq_rel)) {
+            ans.accepted = false;
+            ans.rejectReason = "Host is already handling another incoming connection request";
+            return ans;
+        }
+        struct OfferNegotiationGuard {
+            std::atomic<bool>& active;
+            ~OfferNegotiationGuard() noexcept {
+                active.store(false, std::memory_order_release);
+            }
+        } offerGuard{offerNegotiationActive};
 
         core::PermissionFlags initialPerms = config.initialPermissions;
         if (!allowUnattendedTrusted.load(std::memory_order_acquire) &&
@@ -1002,14 +1048,13 @@ struct HostSession::Impl {
             IncomingConnectionRequest req{};
             req.requestId = nextApprovalReqId.fetch_add(1U, std::memory_order_acq_rel);
             req.guestDeviceId = offer.guestDeviceId;
-            req.guestName =
-                offer.guestDeviceName.empty() ? "Unknown Guest" : offer.guestDeviceName;
+            req.guestName = offer.guestDeviceName.empty() ? "Unknown Guest" : offer.guestDeviceName;
             req.visualFingerprint = guestVisualFp;
             req.isTrustedDevice = guestTrusted;
             req.requestedAtUs = core::nowUs();
-            req.expiresAtUs =
-                req.requestedAtUs +
-                static_cast<std::int64_t>(config.incomingApprovalTimeoutMs) * 1000LL;
+            req.expiresAtUs = req.requestedAtUs +
+                              static_cast<std::int64_t>(config.incomingApprovalTimeoutMs) * 1000LL;
+            req.stopFlag = &stopping;
 
             const auto decision = deps.incomingApprovalHandler(req);
             if (stopping.load(std::memory_order_acquire)) {
@@ -1030,6 +1075,24 @@ struct HostSession::Impl {
             if (decision.initialPermissions.has_value()) {
                 initialPerms = *decision.initialPermissions;
             }
+        }
+
+        // Re-verify state after any approval wait; handle same-Guest fast reconnect cleanly.
+        const auto curState = stateMachine.currentState();
+        if (curState != protocol::SessionState::DiscoveringOrSignaling) {
+            if (isHostBusyForOffer(offer.guestDeviceId, sameGuestReconnect)) {
+                ans.accepted = false;
+                ans.rejectReason = "Host is busy with another active Guest session";
+                return ans;
+            }
+            if (sameGuestReconnect || curState == protocol::SessionState::Reconnecting) {
+                resetActiveGuestSessionToListening("Replacing stale session on Guest reconnect",
+                                                   false);
+            }
+        }
+
+        if (guestTrusted && deps.trustedDeviceStore) {
+            deps.trustedDeviceStore->recordConnected(offer.guestDeviceId);
         }
 
         // Transition DiscoveringOrSignaling -> Handshaking
@@ -1436,7 +1499,8 @@ core::Status HostSession::start(const HostSessionConfig& config, HostSessionDepe
         impl_->revocationListenerId = impl_->deps.trustedDeviceStore->addRevocationListener(
             [this](const core::DeviceId& revokedId) {
                 if (impl_->deps.inputInjector) {
-                    impl_->deps.inputInjector->releaseAllRemoteInputs();
+                    std::lock_guard<std::mutex> lock(impl_->inputMutex);
+                    impl_->inputReconciler.releaseAll(*impl_->deps.inputInjector);
                 }
                 Impl::ControlEvent ev{};
                 ev.kind = Impl::EventKind::GuestRevoked;

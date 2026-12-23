@@ -138,10 +138,48 @@ void runPipeServerLoop(const std::wstring& pipeName, bool allowUnsignedDev, bool
                     "Verified pipe client PID={} (signed={}, path='{}')", verification.clientPid,
                     verification.signatureTrusted, verification.imagePathUtf8);
 
-        while (!g_stopRequested.load(std::memory_order_acquire)) {
+        HANDLE readEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        while (!g_stopRequested.load(std::memory_order_acquire) && readEvent != nullptr) {
+            (void)::ResetEvent(readEvent);
+            OVERLAPPED readOv{};
+            readOv.hEvent = readEvent;
             DWORD bytesRead = 0;
-            const BOOL ok = ::ReadFile(pipe, rxBuf.data(), static_cast<DWORD>(rxBuf.size()),
-                                       &bytesRead, nullptr);
+            BOOL ok = ::ReadFile(pipe, rxBuf.data(), static_cast<DWORD>(rxBuf.size()), &bytesRead,
+                                 &readOv);
+            if (ok == FALSE) {
+                const DWORD err = ::GetLastError();
+                if (err != ERROR_IO_PENDING) {
+                    break;
+                }
+                const HANDLE waits[2] = {readEvent,
+                                         g_stopEvent != nullptr ? g_stopEvent : readEvent};
+                const DWORD waitCount = (g_stopEvent != nullptr) ? 2U : 1U;
+                bool readDone = false;
+                while (!g_stopRequested.load(std::memory_order_acquire)) {
+                    const DWORD waitRes = ::WaitForMultipleObjects(waitCount, waits, FALSE, 250);
+                    if (waitRes == WAIT_OBJECT_0) {
+                        ok = ::GetOverlappedResult(pipe, &readOv, &bytesRead, FALSE);
+                        readDone = true;
+                        break;
+                    }
+                    if (waitRes == WAIT_OBJECT_0 + 1U) {
+                        (void)::CancelIo(pipe);
+                        ok = FALSE;
+                        readDone = true;
+                        break;
+                    }
+                    if (waitRes != WAIT_TIMEOUT) {
+                        (void)::CancelIo(pipe);
+                        ok = FALSE;
+                        readDone = true;
+                        break;
+                    }
+                }
+                if (!readDone) {
+                    (void)::CancelIo(pipe);
+                    break;
+                }
+            }
             if (ok == FALSE || bytesRead == 0) {
                 break;
             }
@@ -161,6 +199,9 @@ void runPipeServerLoop(const std::wstring& pipeName, bool allowUnsignedDev, bool
                     (void)injector.injectWirePacketDirect(pkt);
                 }
             }
+        }
+        if (readEvent != nullptr) {
+            ::CloseHandle(readEvent);
         }
 
         injector.releaseAllRemoteInputs();

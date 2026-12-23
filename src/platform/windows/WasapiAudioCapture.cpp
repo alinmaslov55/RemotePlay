@@ -831,23 +831,38 @@ private:
 
     void appendSamplesToRing(const std::byte* srcBytes, UINT32 frameCount, bool silent,
                              const SourceWaveInfo& srcInfo) noexcept {
+        if (frameCount == 0U) {
+            return;
+        }
         const std::uint16_t srcCh = srcInfo.channels;
         const std::size_t srcStride = srcInfo.blockAlign;
         const std::size_t srcBps = (srcCh > 0U) ? (srcStride / srcCh) : 4U;
         const std::uint8_t dstCh = activeProfile_.channels;
         const core::AudioSampleFormat dstFmt = activeProfile_.sampleFormat;
 
-        for (UINT32 f = 0U; f < frameCount; ++f) {
+        auto pushZeroFrame = [&]() noexcept {
             if (ringCountFrames_ >= ringCapacityFrames_) {
-                // Bounded overwrite-oldest if callback falls behind
                 ringReadFrame_ = (ringReadFrame_ + 1U) % ringCapacityFrames_;
                 --ringCountFrames_;
             }
-
             std::byte* dstBase = ringBuffer_.data() + ringWriteFrame_ * outBlockAlign_;
-            if (silent) {
-                std::memset(dstBase, 0, outBlockAlign_);
-            } else {
+            std::memset(dstBase, 0, outBlockAlign_);
+            ringWriteFrame_ = (ringWriteFrame_ + 1U) % ringCapacityFrames_;
+            ++ringCountFrames_;
+        };
+
+        // Exact 1:1 rate path (zero resampling)
+        if (srcInfo.sampleRateHz == 0U || srcInfo.sampleRateHz == activeProfile_.sampleRateHz) {
+            for (UINT32 f = 0U; f < frameCount; ++f) {
+                if (silent) {
+                    pushZeroFrame();
+                    continue;
+                }
+                if (ringCountFrames_ >= ringCapacityFrames_) {
+                    ringReadFrame_ = (ringReadFrame_ + 1U) % ringCapacityFrames_;
+                    --ringCountFrames_;
+                }
+                std::byte* dstBase = ringBuffer_.data() + ringWriteFrame_ * outBlockAlign_;
                 const std::byte* srcFrame = srcBytes + static_cast<std::size_t>(f) * srcStride;
                 for (std::uint8_t ch = 0U; ch < dstCh; ++ch) {
                     const std::uint16_t mappedCh = (ch < srcCh) ? ch : 0U;
@@ -856,11 +871,35 @@ private:
                     writeSampleFromFloat(
                         dstBase + static_cast<std::size_t>(ch) * outBytesPerSample_, dstFmt, val);
                 }
+                ringWriteFrame_ = (ringWriteFrame_ + 1U) % ringCapacityFrames_;
+                ++ringCountFrames_;
             }
+            return;
+        }
 
+        // Software linear resampler fallback when driver rejected AUTOCONVERTPCM on loopback
+        // (e.g. 44.1 kHz or 96 kHz endpoint -> 48 kHz activeProfile_).
+        auto readSrc = [&](std::size_t frameIdx, std::uint8_t ch) noexcept -> float {
+            const std::byte* srcFrame = srcBytes + frameIdx * srcStride;
+            const std::uint16_t mappedCh = (ch < srcCh) ? ch : 0U;
+            return readSampleAsFloat(srcFrame + static_cast<std::size_t>(mappedCh) * srcBps,
+                                     srcInfo.encoding);
+        };
+        auto emitDst = [&](std::span<const float> chValues) noexcept {
+            if (ringCountFrames_ >= ringCapacityFrames_) {
+                ringReadFrame_ = (ringReadFrame_ + 1U) % ringCapacityFrames_;
+                --ringCountFrames_;
+            }
+            std::byte* dstBase = ringBuffer_.data() + ringWriteFrame_ * outBlockAlign_;
+            for (std::uint8_t ch = 0U; ch < chValues.size(); ++ch) {
+                writeSampleFromFloat(dstBase + static_cast<std::size_t>(ch) * outBytesPerSample_,
+                                     dstFmt, chValues[ch]);
+            }
             ringWriteFrame_ = (ringWriteFrame_ + 1U) % ringCapacityFrames_;
             ++ringCountFrames_;
-        }
+        };
+        resampler_.process(frameCount, srcInfo.sampleRateHz, activeProfile_.sampleRateHz, dstCh,
+                           silent, readSrc, emitDst);
     }
 
     void emitPendingSlices(std::int64_t captureTsUs) {
@@ -1067,6 +1106,7 @@ private:
                             notifier->setActiveEndpointId(client.endpointId);
                         }
                         eventDrivenActive_.store(client.eventDriven, std::memory_order_release);
+                        resampler_.reset();
                         reopened = true;
                         break;
                     }
@@ -1085,10 +1125,19 @@ private:
             }
 
             const std::int64_t nowUs = core::nowUs();
-            if (config_.insertSilenceWhenIdle &&
-                (nowUs - lastEmitUs_) >=
-                    static_cast<std::int64_t>(activeProfile_.frameDurationUs)) {
-                emitSilenceSlice(nowUs);
+            const auto sliceDurUs = static_cast<std::int64_t>(activeProfile_.frameDurationUs);
+            if (config_.insertSilenceWhenIdle && sliceDurUs > 0 &&
+                (nowUs - lastEmitUs_) >= sliceDurUs) {
+                int catchup = 0;
+                while ((nowUs - lastEmitUs_) >= sliceDurUs && catchup < 4 &&
+                       running_.load(std::memory_order_acquire)) {
+                    const std::int64_t nextTs = lastEmitUs_ + sliceDurUs;
+                    emitSilenceSlice(nextTs);
+                    ++catchup;
+                }
+                if ((nowUs - lastEmitUs_) > sliceDurUs * 4) {
+                    lastEmitUs_ = nowUs;
+                }
             }
         }
 
@@ -1116,6 +1165,7 @@ private:
     std::size_t ringWriteFrame_{0U};
     std::size_t ringCountFrames_{0U};
     std::int64_t lastEmitUs_{0};
+    StreamingLinearResampler resampler_{};
 
     AudioFrameCallback onFrame_{};
     std::jthread captureThread_{};

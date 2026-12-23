@@ -7,6 +7,7 @@
 #include "remoteplay/security/DeviceIdentity.hpp"
 #include "remoteplay/security/PairingHandshake.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -95,6 +96,8 @@ struct LanSignalingClientConfig {
     std::optional<std::string> expectedHostTlsFingerprintSha256{};
     std::uint32_t connectTimeoutMs{1000U};
     std::uint32_t ioTimeoutMs{2000U};
+    /// Optional cooperative cancellation flag polled every <= 50 ms during TLS response wait.
+    const std::atomic<bool>* cancelFlag{nullptr};
 };
 
 /// Guest-side one-shot OpenSSL TLS 1.3 direct LAN signaling client.

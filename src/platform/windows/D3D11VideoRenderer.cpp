@@ -260,6 +260,10 @@ public:
 
         // Compute viewport (exact 1:1 centered when native, or aspect-preserving fit)
         D3D11_VIEWPORT vp = computeViewport(frame.surface.width, frame.surface.height);
+        stats_.contentX = vp.TopLeftX;
+        stats_.contentY = vp.TopLeftY;
+        stats_.contentWidth = vp.Width;
+        stats_.contentHeight = vp.Height;
 
         ID3D11RenderTargetView* rtv = backbufferRtv_.Get();
         context_->OMSetRenderTargets(1U, &rtv, nullptr);

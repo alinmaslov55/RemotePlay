@@ -283,6 +283,21 @@ struct GuestStreamViewport::Impl {
         const float w = static_cast<float>(std::max(1, winW));
         const float h = static_cast<float>(std::max(1, winH));
         input::VideoContentRect content{0.0F, 0.0F, w, h, 0U};
+
+        if (renderer) {
+            const auto rs = renderer->stats();
+            if (rs.contentWidth > 0.5F && rs.contentHeight > 0.5F) {
+                int pixW = 0;
+                int pixH = 0;
+                SDL_GetWindowSizeInPixels(window, &pixW, &pixH);
+                const float scaleX = (pixW > 0) ? (w / static_cast<float>(pixW)) : 1.0F;
+                const float scaleY = (pixH > 0) ? (h / static_cast<float>(pixH)) : 1.0F;
+                content.x = rs.contentX * scaleX;
+                content.y = rs.contentY * scaleY;
+                content.width = rs.contentWidth * scaleX;
+                content.height = rs.contentHeight * scaleY;
+            }
+        }
         inputPipeline.setViewportBounds(w, h, content);
     }
 
@@ -486,7 +501,7 @@ core::Status GuestStreamViewport::initialize(const GuestViewportConfig& config,
     const bool hasSdlFocus = (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_INPUT_FOCUS) != 0U;
     impl_->inputPipeline.setViewportFocused(hasSdlFocus, core::nowUs());
 
-    if (config.displayMode != ViewportDisplayMode::Windowed) {
+    if (!config.startHidden && config.displayMode != ViewportDisplayMode::Windowed) {
         if (auto dmSt = setDisplayMode(config.displayMode); !dmSt.has_value()) {
             RP_LOG_WARN(core::LogCategory::Ui,
                         "Initial display mode '{}' unavailable; staying Windowed: {}",
@@ -513,6 +528,17 @@ core::Status GuestStreamViewport::initialize(const GuestViewportConfig& config,
                 rendCfg.viewportWidth, rendCfg.viewportHeight,
                 viewportDisplayModeName(impl_->currentMode));
     return {};
+}
+
+void GuestStreamViewport::show() noexcept {
+    if (!impl_->initialized || impl_->window == nullptr) {
+        return;
+    }
+    (void)SDL_ShowWindow(impl_->window);
+    (void)SDL_RaiseWindow(impl_->window);
+    impl_->updateInputViewportBounds();
+    const bool hasSdlFocus = (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_INPUT_FOCUS) != 0U;
+    impl_->inputPipeline.setViewportFocused(hasSdlFocus, core::nowUs());
 }
 
 void GuestStreamViewport::setHudInfo(const GuestViewportHudInfo& info) {
@@ -716,7 +742,11 @@ core::Status GuestStreamViewport::presentFrame(const core::GpuVideoFrame& frame)
     media::PresentHints hints{};
     hints.allowTearing = impl_->config.allowTearingVrr;
     hints.renderOverlayHud = renderOverlay;
-    return impl_->renderer->present(frame, hints);
+    auto st = impl_->renderer->present(frame, hints);
+    if (st.has_value()) {
+        impl_->updateInputViewportBounds();
+    }
+    return st;
 }
 
 bool GuestStreamViewport::handleSdlEvent(const void* sdlEventPtr) {

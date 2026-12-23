@@ -827,6 +827,7 @@ struct GuestSession::Impl {
         cliCfg.hostPort = hostPort;
         cliCfg.connectTimeoutMs = 2000U;
         cliCfg.ioTimeoutMs = 35000U;
+        cliCfg.cancelFlag = config.cancelConnectFlag;
         cliCfg.expectedHostTlsFingerprintSha256 = std::move(expectedTlsFp);
 
         auto ansRes = network::LanDirectSignalingClient::exchangeOffer(cliCfg, lanOffer);
@@ -1216,6 +1217,13 @@ GuestSessionStats GuestSession::stats() const {
     s.state = impl_->stateMachine.currentState();
     s.reconfigureEpoch = impl_->activeEpoch;
     s.videoPacketsReceived = impl_->videoPacketsReceived.load(std::memory_order_relaxed);
+    if (impl_->peerConnection) {
+        const auto pcStats = impl_->peerConnection->stats();
+        s.bytesReceivedTotal = pcStats.bytesReceived;
+        if (pcStats.rttMs.has_value()) {
+            s.rttMs = *pcStats.rttMs;
+        }
+    }
     s.framesDecoded = impl_->framesDecoded.load(std::memory_order_relaxed);
     s.framesPresented = impl_->framesPresented.load(std::memory_order_relaxed);
     s.audioFramesRendered = impl_->audioFramesRendered.load(std::memory_order_relaxed);

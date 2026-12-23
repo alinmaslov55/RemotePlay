@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <span>
 
 namespace remoteplay::input {
@@ -51,11 +52,14 @@ public:
 
 private:
     [[nodiscard]] core::Status dispatchPacket(const protocol::InputWirePacket& packet);
-    [[nodiscard]] core::Status trySendViaPipe(const protocol::InputWirePacket& packet);
-    void tryReconnectPipe() noexcept;
-    void closePipe() noexcept;
+    [[nodiscard]] core::Status
+    injectWirePacketDirectLocked(const protocol::InputWirePacket& packet);
+    [[nodiscard]] core::Status trySendViaPipeLocked(const protocol::InputWirePacket& packet);
+    void tryReconnectPipeLocked() noexcept;
+    void closePipeLocked() noexcept;
     void syncDesktopIfNeeded() noexcept;
 
+    mutable std::mutex stateMutex_{};
     InputInjectorConfig config_{};
     void* pipeHandle_{nullptr};
     std::int64_t lastPipeAttemptUs_{0};

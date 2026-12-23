@@ -1,7 +1,9 @@
 #include "remoteplay/input/PipeSecurity.hpp"
 
 #include <aclapi.h>
+#include <algorithm>
 #include <cstring>
+#include <cwctype>
 #include <memory>
 #include <sddl.h>
 #include <softpub.h>
@@ -49,6 +51,29 @@ namespace {
     }
     outSidCopy = sidCopy;
     return {};
+}
+
+[[nodiscard]] bool equalsIcase(std::wstring_view a, std::wstring_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0U; i < a.size(); ++i) {
+        const wchar_t ca = (a[i] == L'/') ? L'\\' : static_cast<wchar_t>(std::towlower(a[i]));
+        const wchar_t cb = (b[i] == L'/') ? L'\\' : static_cast<wchar_t>(std::towlower(b[i]));
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::pair<std::wstring_view, std::wstring_view>
+splitDirAndFile(std::wstring_view fullPath) noexcept {
+    const std::size_t slashPos = fullPath.find_last_of(L"\\/");
+    if (slashPos == std::wstring_view::npos) {
+        return {std::wstring_view{}, fullPath};
+    }
+    return {fullPath.substr(0U, slashPos), fullPath.substr(slashPos + 1U)};
 }
 
 [[nodiscard]] bool verifyAuthenticodeFile(const wchar_t* imagePath) noexcept {
@@ -304,6 +329,19 @@ PipeClientVerificationResult verifyConnectedPipeClient(void* pipeHandle,
     }
     result.imagePathUtf8 = wideToUtf8(imagePath);
 
+    wchar_t serverPath[MAX_PATH * 2]{};
+    const DWORD serverLen =
+        ::GetModuleFileNameW(nullptr, serverPath, static_cast<DWORD>(std::size(serverPath)));
+    const std::wstring_view serverView(serverPath, serverLen);
+
+    if (!isAuthorizedElevationClientPath(std::wstring_view(imagePath, pathLen), serverView,
+                                         allowUnsignedDev)) {
+        result.rejectReason =
+            "Client executable image is not an authorized RemotePlay binary in the install "
+            "directory";
+        return result;
+    }
+
     result.signatureTrusted = verifyAuthenticodeFile(imagePath);
     if (!result.signatureTrusted && !allowUnsignedDev) {
         result.rejectReason = "Client binary signature failed WinVerifyTrust policy";
@@ -312,6 +350,26 @@ PipeClientVerificationResult verifyConnectedPipeClient(void* pipeHandle,
 
     result.verified = true;
     return result;
+}
+
+bool isAuthorizedElevationClientPath(std::wstring_view clientPath, std::wstring_view serverPath,
+                                     bool allowUnsignedDev) noexcept {
+    const auto [clientDir, clientFile] = splitDirAndFile(clientPath);
+    const auto [serverDir, serverFile] = splitDirAndFile(serverPath);
+    (void)serverFile;
+
+    if (allowUnsignedDev) {
+        return equalsIcase(clientFile, L"remoteplay.exe") ||
+               equalsIcase(clientFile, L"rp_tests.exe");
+    }
+
+    if (!equalsIcase(clientFile, L"remoteplay.exe")) {
+        return false;
+    }
+    if (clientDir.empty() || serverDir.empty()) {
+        return false;
+    }
+    return equalsIcase(clientDir, serverDir);
 }
 
 } // namespace remoteplay::input

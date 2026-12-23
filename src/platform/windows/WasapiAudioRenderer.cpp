@@ -580,7 +580,8 @@ private:
                 const HRESULT pHr = client3->GetSharedModeEnginePeriod(
                     mixFmt, &defPeriod, &fundPeriod, &minPeriod, &maxPeriod);
                 if (SUCCEEDED(pHr) && minPeriod > 0U &&
-                    mixFmt->nSamplesPerSec == streamProfile_.sampleRateHz) {
+                    mixFmt->nSamplesPerSec == streamProfile_.sampleRateHz &&
+                    mixFmt->nChannels == streamProfile_.channels) {
                     const HRESULT initHr = client3->InitializeSharedAudioStream(
                         AUDCLNT_STREAMFLAGS_EVENTCALLBACK, minPeriod, mixFmt, nullptr);
                     if (SUCCEEDED(initHr)) {
@@ -630,7 +631,8 @@ private:
 
         WAVEFORMATEXTENSIBLE streamWf = buildWaveFormat(
             streamProfile_.sampleRateHz, streamProfile_.channels, RenderWireEncoding::Float32);
-        const bool useStreamConvert = (mixFmt->nSamplesPerSec != streamProfile_.sampleRateHz);
+        const bool useStreamConvert = (mixFmt->nSamplesPerSec != streamProfile_.sampleRateHz ||
+                                       mixFmt->nChannels != streamProfile_.channels);
         const WAVEFORMATEX* initFmt = useStreamConvert ? &streamWf.Format : mixFmt;
         DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
         if (useStreamConvert) {
@@ -767,7 +769,9 @@ private:
             bool needReopen = reopenRequested_.exchange(false, std::memory_order_acq_rel) ||
                               (waitRes == WAIT_OBJECT_0 + 1);
 
-            if (!needReopen && client.client && client.renderClient) {
+            const bool canRenderNow = !needReopen && client.client && client.renderClient &&
+                                      (!client.exclusive || waitRes == WAIT_OBJECT_0 + 2);
+            if (canRenderNow) {
                 UINT32 padding = 0U;
                 HRESULT padHr = S_OK;
                 if (!client.exclusive) {

@@ -20,6 +20,7 @@
 #include "remoteplay/security/PermissionManager.hpp"
 #include "remoteplay/security/TrustedDeviceStore.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -61,6 +62,9 @@ struct IncomingConnectionRequest {
     bool isTrustedDevice{false};
     std::int64_t requestedAtUs{0};
     std::int64_t expiresAtUs{0};
+    /// Optional non-owning HostSession stop flag; turns true if HostSession::stop() is called
+    /// while an interactive incomingApprovalHandler is awaiting user input.
+    const std::atomic<bool>* stopFlag{nullptr};
 };
 
 struct IncomingApprovalDecision {

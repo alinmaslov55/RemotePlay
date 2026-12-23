@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace remoteplay::input {
@@ -47,10 +48,19 @@ createDaclLockedServerPipe(const std::wstring& pipeName, const LockedPipeSecurit
                            std::uint32_t bufferSizeBytes = 4096U);
 
 /// Strictly validates a connected Named Pipe client: verifies client PID, impersonates to check
-/// token user SID against `attrs` + session ID, resolves executable image path, and verifies
-/// WinVerifyTrust Authenticode signature (unless `allowUnsignedDev == true`).
+/// token user SID against `attrs` + session ID, resolves executable image path (pinning to the
+/// service's own install directory in production mode), and verifies WinVerifyTrust Authenticode
+/// signature (unless `allowUnsignedDev == true`).
 [[nodiscard]] PipeClientVerificationResult
 verifyConnectedPipeClient(void* pipeHandle, const LockedPipeSecurityAttributes& attrs,
                           bool allowUnsignedDev = false);
+
+/// Pure path policy helper verifying that `clientPath` is an authorized RemotePlay executable.
+/// In production (`allowUnsignedDev == false`), requires basename `remoteplay.exe` AND an exact
+/// parent-directory match with `serverPath` so a user cannot copy a third-party signed binary to
+/// `%TEMP%\remoteplay.exe` to bypass verification.
+[[nodiscard]] bool isAuthorizedElevationClientPath(std::wstring_view clientPath,
+                                                   std::wstring_view serverPath,
+                                                   bool allowUnsignedDev) noexcept;
 
 } // namespace remoteplay::input

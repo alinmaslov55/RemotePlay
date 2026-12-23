@@ -166,45 +166,180 @@ void configureTcpSocketTimeouts(NativeSocket sock, std::uint32_t timeoutMs) noex
     return true;
 }
 
-[[nodiscard]] bool sslWriteExact(SSL* ssl, const void* data, std::size_t len) noexcept {
+[[nodiscard]] int waitSocketEventOrCancel(NativeSocket sock, bool wantWrite,
+                                          std::uint32_t timeoutMs,
+                                          const std::atomic<bool>* cancelFlag) noexcept {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    for (;;) {
+        if (cancelFlag != nullptr && cancelFlag->load(std::memory_order_acquire)) {
+            return 1; // Cancelled
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return -1; // Timeout
+        }
+        const auto remainMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        const int sliceMs = static_cast<int>(std::clamp<std::int64_t>(remainMs, 1LL, 50LL));
+#ifdef _WIN32
+        WSAPOLLFD pfd{};
+        pfd.fd = sock;
+        pfd.events = wantWrite ? POLLWRNORM : POLLRDNORM;
+        const int rc = ::WSAPoll(&pfd, 1U, sliceMs);
+#else
+        pollfd pfd{};
+        pfd.fd = sock;
+        pfd.events = wantWrite ? POLLOUT : POLLIN;
+        const int rc = ::poll(&pfd, 1U, sliceMs);
+#endif
+        if (rc > 0) {
+            return 0; // Ready or error/HUP ready to inspect
+        }
+        if (rc < 0) {
+            return -1;
+        }
+    }
+}
+
+void setSocketNonBlocking(NativeSocket sock, bool nonBlocking) noexcept {
+#ifdef _WIN32
+    u_long mode = nonBlocking ? 1UL : 0UL;
+    (void)::ioctlsocket(sock, FIONBIO, &mode);
+#else
+    const int flags = ::fcntl(sock, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)::fcntl(sock, F_SETFL, nonBlocking ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK));
+    }
+#endif
+}
+
+[[nodiscard]] bool sslWriteExact(SSL* ssl, const void* data, std::size_t len,
+                                 NativeSocket sock = kInvalidSocket, std::uint32_t timeoutMs = 0U,
+                                 const std::atomic<bool>* cancelFlag = nullptr,
+                                 bool* outCancelled = nullptr) noexcept {
     const auto* ptr = static_cast<const std::uint8_t*>(data);
     std::size_t written = 0U;
+    const bool nonBlocking = (sock != kInvalidSocket);
+    const auto deadline =
+        (timeoutMs > 0U) ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs))
+                         : std::chrono::steady_clock::time_point{};
     while (written < len) {
-        const int n = SSL_write(ssl, ptr + written, static_cast<int>(len - written));
-        if (n <= 0) {
+        if (cancelFlag != nullptr && cancelFlag->load(std::memory_order_acquire)) {
+            if (outCancelled != nullptr) {
+                *outCancelled = true;
+            }
             return false;
         }
-        written += static_cast<std::size_t>(n);
+        const int n = SSL_write(ssl, ptr + written, static_cast<int>(len - written));
+        if (n > 0) {
+            written += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (!nonBlocking) {
+            return false;
+        }
+        const int sslErr = SSL_get_error(ssl, n);
+        if (sslErr != SSL_ERROR_WANT_READ && sslErr != SSL_ERROR_WANT_WRITE) {
+            return false;
+        }
+        std::uint32_t remMs = (timeoutMs > 0U) ? timeoutMs : 2000U;
+        if (timeoutMs > 0U) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return false;
+            }
+            remMs = static_cast<std::uint32_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        }
+        const int waitRc =
+            waitSocketEventOrCancel(sock, sslErr == SSL_ERROR_WANT_WRITE, remMs, cancelFlag);
+        if (waitRc == 1) {
+            if (outCancelled != nullptr) {
+                *outCancelled = true;
+            }
+            return false;
+        }
+        if (waitRc < 0) {
+            return false;
+        }
     }
     return true;
 }
 
-[[nodiscard]] bool sslReadExact(SSL* ssl, void* data, std::size_t len) noexcept {
+[[nodiscard]] bool sslReadExact(SSL* ssl, void* data, std::size_t len,
+                                NativeSocket sock = kInvalidSocket, std::uint32_t timeoutMs = 0U,
+                                const std::atomic<bool>* cancelFlag = nullptr,
+                                bool* outCancelled = nullptr) noexcept {
     auto* ptr = static_cast<std::uint8_t*>(data);
     std::size_t total = 0U;
+    const bool nonBlocking = (sock != kInvalidSocket);
+    const auto deadline =
+        (timeoutMs > 0U) ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs))
+                         : std::chrono::steady_clock::time_point{};
     while (total < len) {
-        const int n = SSL_read(ssl, ptr + total, static_cast<int>(len - total));
-        if (n <= 0) {
+        if (cancelFlag != nullptr && cancelFlag->load(std::memory_order_acquire)) {
+            if (outCancelled != nullptr) {
+                *outCancelled = true;
+            }
             return false;
         }
-        total += static_cast<std::size_t>(n);
+        const int n = SSL_read(ssl, ptr + total, static_cast<int>(len - total));
+        if (n > 0) {
+            total += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (!nonBlocking) {
+            return false;
+        }
+        const int sslErr = SSL_get_error(ssl, n);
+        if (sslErr != SSL_ERROR_WANT_READ && sslErr != SSL_ERROR_WANT_WRITE) {
+            return false;
+        }
+        std::uint32_t remMs = (timeoutMs > 0U) ? timeoutMs : 2000U;
+        if (timeoutMs > 0U) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return false;
+            }
+            remMs = static_cast<std::uint32_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        }
+        const int waitRc =
+            waitSocketEventOrCancel(sock, sslErr == SSL_ERROR_WANT_WRITE, remMs, cancelFlag);
+        if (waitRc == 1) {
+            if (outCancelled != nullptr) {
+                *outCancelled = true;
+            }
+            return false;
+        }
+        if (waitRc < 0) {
+            return false;
+        }
     }
     return true;
 }
 
-[[nodiscard]] bool writeFramedPayload(SSL* ssl, std::string_view payload) noexcept {
+[[nodiscard]] bool writeFramedPayload(SSL* ssl, std::string_view payload,
+                                      NativeSocket sock = kInvalidSocket,
+                                      std::uint32_t timeoutMs = 0U,
+                                      const std::atomic<bool>* cancelFlag = nullptr,
+                                      bool* outCancelled = nullptr) noexcept {
     if (payload.empty() || payload.size() > kMaxSignalingFrameBytes) {
         return false;
     }
     std::array<std::byte, 4> hdr{};
     protocol::writeBe32(hdr.data(), static_cast<std::uint32_t>(payload.size()));
-    return sslWriteExact(ssl, hdr.data(), hdr.size()) &&
-           sslWriteExact(ssl, payload.data(), payload.size());
+    return sslWriteExact(ssl, hdr.data(), hdr.size(), sock, timeoutMs, cancelFlag, outCancelled) &&
+           sslWriteExact(ssl, payload.data(), payload.size(), sock, timeoutMs, cancelFlag,
+                         outCancelled);
 }
 
-[[nodiscard]] bool readFramedPayload(SSL* ssl, std::string& out) {
+[[nodiscard]] bool readFramedPayload(SSL* ssl, std::string& out, NativeSocket sock = kInvalidSocket,
+                                     std::uint32_t timeoutMs = 0U,
+                                     const std::atomic<bool>* cancelFlag = nullptr,
+                                     bool* outCancelled = nullptr) {
     std::array<std::byte, 4> hdr{};
-    if (!sslReadExact(ssl, hdr.data(), hdr.size())) {
+    if (!sslReadExact(ssl, hdr.data(), hdr.size(), sock, timeoutMs, cancelFlag, outCancelled)) {
         return false;
     }
     const std::uint32_t len = protocol::readBe32(hdr.data());
@@ -212,7 +347,7 @@ void configureTcpSocketTimeouts(NativeSocket sock, std::uint32_t timeoutMs) noex
         return false;
     }
     out.resize(len);
-    return sslReadExact(ssl, out.data(), len);
+    return sslReadExact(ssl, out.data(), len, sock, timeoutMs, cancelFlag, outCancelled);
 }
 
 [[nodiscard]] nlohmann::json serializeCandidatesJson(const std::vector<IceCandidate>& cands) {
@@ -644,13 +779,19 @@ struct LanDirectSignalingServer::Impl {
                         ans.accepted = false;
                         ans.rejectReason = "SelfLoopBlocked: Guest DeviceId matches Host DeviceId";
                     } else if (handler) {
-                        std::lock_guard<std::mutex> offerLock(offerHandlerMutex);
-                        ans = handler(offer);
-                        if (ans.hostDeviceId.isZero()) {
-                            ans.hostDeviceId = config.hostDeviceId;
-                        }
-                        if (ans.hostDeviceName.empty()) {
-                            ans.hostDeviceName = config.hostDeviceName;
+                        std::unique_lock<std::mutex> offerLock(offerHandlerMutex, std::try_to_lock);
+                        if (!offerLock.owns_lock()) {
+                            ans.accepted = false;
+                            ans.rejectReason =
+                                "Host is already handling another incoming connection request";
+                        } else {
+                            ans = handler(offer);
+                            if (ans.hostDeviceId.isZero()) {
+                                ans.hostDeviceId = config.hostDeviceId;
+                            }
+                            if (ans.hostDeviceName.empty()) {
+                                ans.hostDeviceName = config.hostDeviceName;
+                            }
                         }
                     } else {
                         ans.accepted = false;
@@ -966,11 +1107,52 @@ exchangeTlsFramedJson(const LanSignalingClientConfig& config, std::string_view r
                                "Failed to create LAN signaling TCP client socket");
     }
     configureTcpSocketTimeouts(sock, config.ioTimeoutMs);
+    setSocketNonBlocking(sock, true);
 
-    if (connect(sock, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) != 0) {
+    if (config.cancelFlag != nullptr && config.cancelFlag->load(std::memory_order_acquire)) {
         closeTcpSocket(sock);
-        return core::makeError(core::ErrorCode::ConnectionRefused,
-                               "Failed to connect to LAN Host signaling port");
+        return core::makeError(core::ErrorCode::Timeout, "LAN signaling cancelled by caller");
+    }
+
+    const std::uint32_t connectBudgetMs =
+        (config.connectTimeoutMs > 0U) ? config.connectTimeoutMs : 2000U;
+    if (connect(sock, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst)) != 0) {
+#ifdef _WIN32
+        const int err = ::WSAGetLastError();
+        const bool inProgress = (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS);
+#else
+        const bool inProgress = (errno == EINPROGRESS);
+#endif
+        if (!inProgress) {
+            closeTcpSocket(sock);
+            return core::makeError(core::ErrorCode::ConnectionRefused,
+                                   "Failed to connect to LAN Host signaling port");
+        }
+        const int waitRc =
+            waitSocketEventOrCancel(sock, /*wantWrite=*/true, connectBudgetMs, config.cancelFlag);
+        if (waitRc == 1) {
+            closeTcpSocket(sock);
+            return core::makeError(core::ErrorCode::Timeout, "LAN signaling cancelled by caller");
+        }
+        if (waitRc < 0) {
+            closeTcpSocket(sock);
+            return core::makeError(core::ErrorCode::Timeout,
+                                   "Timed out connecting to LAN Host signaling port");
+        }
+        int soErr = 0;
+#ifdef _WIN32
+        int soLen = sizeof(soErr);
+        const int optRc =
+            getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &soLen);
+#else
+        socklen_t soLen = sizeof(soErr);
+        const int optRc = getsockopt(sock, SOL_SOCKET, SO_ERROR, &soErr, &soLen);
+#endif
+        if (optRc != 0 || soErr != 0) {
+            closeTcpSocket(sock);
+            return core::makeError(core::ErrorCode::ConnectionRefused,
+                                   "Failed to connect to LAN Host signaling port");
+        }
     }
 
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
@@ -996,10 +1178,43 @@ exchangeTlsFramedJson(const LanSignalingClientConfig& config, std::string_view r
         closeTcpSocket(sock);
     };
 
-    if (SSL_connect(ssl) != 1) {
-        cleanup();
-        return core::makeError(core::ErrorCode::AuthFailed,
-                               "TLS 1.3 handshake with LAN Host failed");
+    const auto handshakeDeadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(connectBudgetMs);
+    for (;;) {
+        if (config.cancelFlag != nullptr && config.cancelFlag->load(std::memory_order_acquire)) {
+            cleanup();
+            return core::makeError(core::ErrorCode::Timeout, "LAN signaling cancelled by caller");
+        }
+        const int hsRc = SSL_connect(ssl);
+        if (hsRc == 1) {
+            break;
+        }
+        const int sslErr = SSL_get_error(ssl, hsRc);
+        if (sslErr != SSL_ERROR_WANT_READ && sslErr != SSL_ERROR_WANT_WRITE) {
+            cleanup();
+            return core::makeError(core::ErrorCode::AuthFailed,
+                                   "TLS 1.3 handshake with LAN Host failed");
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= handshakeDeadline) {
+            cleanup();
+            return core::makeError(core::ErrorCode::Timeout,
+                                   "TLS 1.3 handshake with LAN Host timed out");
+        }
+        const auto remMs = static_cast<std::uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(handshakeDeadline - now).count());
+        const int waitRc =
+            waitSocketEventOrCancel(sock, sslErr == SSL_ERROR_WANT_WRITE,
+                                    std::max<std::uint32_t>(1U, remMs), config.cancelFlag);
+        if (waitRc == 1) {
+            cleanup();
+            return core::makeError(core::ErrorCode::Timeout, "LAN signaling cancelled by caller");
+        }
+        if (waitRc < 0) {
+            cleanup();
+            return core::makeError(core::ErrorCode::Timeout,
+                                   "TLS 1.3 handshake with LAN Host timed out");
+        }
     }
 
     X509* peerCert = SSL_get1_peer_certificate(ssl);
@@ -1024,15 +1239,30 @@ exchangeTlsFramedJson(const LanSignalingClientConfig& config, std::string_view r
                                "Host");
     }
 
-    if (!writeFramedPayload(ssl, requestJson)) {
+    if (config.cancelFlag != nullptr && config.cancelFlag->load(std::memory_order_acquire)) {
         cleanup();
+        return core::makeError(core::ErrorCode::Timeout, "LAN signaling cancelled by caller");
+    }
+
+    bool writeCancelled = false;
+    if (!writeFramedPayload(ssl, requestJson, sock, config.ioTimeoutMs, config.cancelFlag,
+                            &writeCancelled)) {
+        cleanup();
+        if (writeCancelled) {
+            return core::makeError(core::ErrorCode::Timeout, "LAN signaling cancelled by caller");
+        }
         return core::makeError(core::ErrorCode::NetworkError,
                                "Failed to write LAN signaling payload over TLS 1.3");
     }
 
     std::string responseJson;
-    if (!readFramedPayload(ssl, responseJson)) {
+    bool cancelled = false;
+    if (!readFramedPayload(ssl, responseJson, sock, config.ioTimeoutMs, config.cancelFlag,
+                           &cancelled)) {
         cleanup();
+        if (cancelled) {
+            return core::makeError(core::ErrorCode::Timeout, "LAN signaling cancelled by caller");
+        }
         return core::makeError(core::ErrorCode::NetworkError,
                                "Failed to read LAN signaling response over TLS 1.3");
     }

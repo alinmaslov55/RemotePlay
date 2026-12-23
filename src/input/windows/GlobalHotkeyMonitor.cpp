@@ -227,9 +227,14 @@ struct GlobalHotkeyMonitor::Impl {
             }
             targetKeyHeld = true;
 
+            const bool ctrlNow = rawCtrlDown || ((::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
+            const bool altNow = rawAltDown || ((::GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+            const bool shiftNow = rawShiftDown || ((::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
+            const bool winNow = rawWinDown || ((::GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                                ((::GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
             const std::uint32_t currentMods =
-                (rawAltDown ? kHotkeyModAlt : 0U) | (rawCtrlDown ? kHotkeyModCtrl : 0U) |
-                (rawShiftDown ? kHotkeyModShift : 0U) | (rawWinDown ? kHotkeyModWin : 0U);
+                (altNow ? kHotkeyModAlt : 0U) | (ctrlNow ? kHotkeyModCtrl : 0U) |
+                (shiftNow ? kHotkeyModShift : 0U) | (winNow ? kHotkeyModWin : 0U);
             if ((currentMods & spec.winModifiers) == spec.winModifiers) {
                 fireKillSwitch(core::nowUs());
             }

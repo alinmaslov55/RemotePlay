@@ -16,6 +16,7 @@
 #include "remoteplay/protocol/SessionControlProtocol.hpp"
 #include "remoteplay/security/DeviceIdentity.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -63,12 +64,15 @@ struct GuestSessionConfig {
     bool enableAudioPlayback{true};
     bool audioExclusiveMode{false};
     std::size_t maxEncodedFrameBytes{16U * 1024U * 1024U}; ///< Supports multi-MiB 4K lossless IDRs
+    const std::atomic<bool>* cancelConnectFlag{nullptr};
 };
 
 struct GuestSessionStats {
     protocol::SessionState state{protocol::SessionState::Idle};
     std::uint32_t reconfigureEpoch{0U};
     std::uint64_t videoPacketsReceived{0U};
+    std::uint64_t bytesReceivedTotal{0U};
+    std::uint32_t rttMs{0U};
     std::uint64_t framesDecoded{0U};
     std::uint64_t framesPresented{0U};
     std::uint64_t audioFramesRendered{0U};

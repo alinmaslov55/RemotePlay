@@ -1270,7 +1270,11 @@ std::optional<SelectedCandidatePair> PeerConnection::selectedCandidatePair() con
     }
     rtc::Candidate localCand;
     rtc::Candidate remoteCand;
-    if (!impl_->pc->getSelectedCandidatePair(&localCand, &remoteCand)) {
+    try {
+        if (!impl_->pc->getSelectedCandidatePair(&localCand, &remoteCand)) {
+            return std::nullopt;
+        }
+    } catch (...) {
         return std::nullopt;
     }
     SelectedCandidatePair pair{};

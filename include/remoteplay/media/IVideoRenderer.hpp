@@ -48,6 +48,10 @@ struct RendererStats {
     bool hdr10Active{false};
     bool exclusiveFullscreenActive{false};
     bool blanked{false};
+    float contentX{0.0F};
+    float contentY{0.0F};
+    float contentWidth{0.0F};
+    float contentHeight{0.0F};
 };
 
 /// Platform-independent zero-copy GPU video presenter (Direct3D 11/12 / Vulkan / Metal).

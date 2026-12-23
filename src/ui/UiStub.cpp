@@ -91,6 +91,7 @@ struct PendingGuestConnectResult {
     std::string hostAddress{};
     std::uint16_t hostPort{0U};
     std::optional<core::DeviceId> targetHostId{};
+    ViewportDisplayMode targetDisplayMode{ViewportDisplayMode::BorderlessFullscreen};
     std::unique_ptr<guest::GuestSession> session{};
     std::unique_ptr<GuestStreamViewport> viewport{};
 };
@@ -150,6 +151,8 @@ struct LiveUiCoordinator {
     std::uint64_t lastHostEncodedBytes{0U};
     std::uint32_t hostBitrateKbps{0U};
     std::uint64_t lastGuestPresentedFrames{0U};
+    std::uint64_t lastGuestReceivedBytes{0U};
+    std::uint32_t guestBitrateKbps{0U};
     std::uint64_t guestPresentedCount{0U};
     double liveFps{0.0};
     std::int64_t lastPeriodicPublishUs{0};
@@ -481,7 +484,11 @@ struct LiveUiCoordinator {
         vpCfg.windowTitle = "RemotePlay Stream - " + displayHostName;
         vpCfg.width = 1280U;
         vpCfg.height = 720U;
-        vpCfg.displayMode = preferredViewportMode;
+        // Keep the stream window hidden while awaiting Host approval / LAN handshake so Windows
+        // never shows an unpumped black window; reveal and apply targetDisplayMode in tick() once
+        // the stream actually connects.
+        vpCfg.displayMode = ViewportDisplayMode::Windowed;
+        vpCfg.startHidden = true;
         vpCfg.allowTearingVrr = controller.appConfig().quality.allowTearingVrr;
         vpCfg.requireNative1to1 = controller.appConfig().quality.requireNative1to1;
         vpCfg.enableHdr10 = controller.appConfig().video.colorSpace.hdr.enabled;
@@ -516,11 +523,14 @@ struct LiveUiCoordinator {
         gsCfg.udpBeaconPort = controller.appConfig().host.lanDiscoveryPort;
         gsCfg.enableAudioPlayback = controller.appConfig().guest.enableAudioPlayback;
         gsCfg.audioExclusiveMode = controller.appConfig().guest.audioExclusiveMode;
+        gsCfg.cancelConnectFlag = &cancelConnectRequested;
 
         auto vpRaw = vp.release();
         auto localId = context.localDeviceIdentity;
+        const ViewportDisplayMode targetDisplayMode = preferredViewportMode;
         connectWorker = std::jthread([this, gsCfg, hostAddr, hostPort, expectedTlsFp, targetHostId,
-                                      displayHostName, vpRaw, localId](std::stop_token) {
+                                      displayHostName, targetDisplayMode, vpRaw,
+                                      localId](std::stop_token) {
             std::unique_ptr<GuestStreamViewport> ownedVp(vpRaw);
             auto sess = std::make_unique<guest::GuestSession>();
 
@@ -567,12 +577,16 @@ struct LiveUiCoordinator {
             res->hostAddress = hostAddr;
             res->hostPort = hostPort;
             res->targetHostId = targetHostId;
+            res->targetDisplayMode = targetDisplayMode;
 
             auto connSt = sess->connectDirect(gsCfg, hostAddr, hostPort, expectedTlsFp,
                                               std::move(gsDeps), targetHostId);
             if (!connSt.has_value() || cancelConnectRequested.load(std::memory_order_acquire)) {
                 sess->stop();
-                ownedVp->shutdown();
+                // NEVER call ownedVp->shutdown() on a worker thread: SDL_DestroyWindow / Win32
+                // DestroyWindow MUST run strictly on the main UI thread in
+                // tick()/stopGuestStream().
+                res->viewport = std::move(ownedVp);
                 res->success = false;
                 res->bannerMessage = !connSt.has_value()
                                          ? ("Connection failed: " + connSt.error().message)
@@ -651,6 +665,8 @@ struct LiveUiCoordinator {
                 snap.activeCodecSummary = activeGuestCodecSummary;
                 snap.fidelityExplanation = gsStats.lastExplanation;
                 snap.droppedFrames = gsStats.renderMailboxDrops;
+                snap.rttMs = static_cast<double>(gsStats.rttMs);
+                snap.bitrateKbps = guestBitrateKbps;
                 snap.fps = liveFps;
             } else {
                 snap.sessionState = protocol::SessionState::DiscoveringOrSignaling;
@@ -830,7 +846,7 @@ struct LiveUiCoordinator {
             break;
         }
         case UiCommandKind::DisconnectSession: {
-            if (guestSession || viewport) {
+            if (guestSession || viewport || connectInFlight.load(std::memory_order_acquire)) {
                 stopGuestStream(true, "Disconnected from Host.");
             } else {
                 (void)controller.switchMode(session::AppMode::Idle);
@@ -1044,6 +1060,10 @@ struct LiveUiCoordinator {
             }
             if (doneConn) {
                 if (!doneConn->success) {
+                    if (doneConn->viewport) {
+                        doneConn->viewport->shutdown();
+                        doneConn->viewport.reset();
+                    }
                     RP_LOG_ERROR(core::LogCategory::Session, "{}", doneConn->bannerMessage);
                     banner = std::move(doneConn->bannerMessage);
                     bannerError = true;
@@ -1068,6 +1088,10 @@ struct LiveUiCoordinator {
                             (void)viewport->handleSdlEvent(sdlEv);
                         }
                     });
+                    viewport->show();
+                    if (doneConn->targetDisplayMode != ViewportDisplayMode::Windowed) {
+                        (void)viewport->setDisplayMode(doneConn->targetDisplayMode);
+                    }
                     shell.setActiveStreamingMode(true);
                     banner = std::move(doneConn->bannerMessage);
                     bannerError = false;
@@ -1148,11 +1172,19 @@ struct LiveUiCoordinator {
                     (static_cast<double>(bytesDelta) * 8.0) / (sec * 1000.0));
                 snapshotDirty.store(true, std::memory_order_release);
             } else if (guestSession && viewport) {
+                const auto gsStats = guestSession->stats();
                 const std::uint64_t delta = (guestPresentedCount >= lastGuestPresentedFrames)
                                                 ? (guestPresentedCount - lastGuestPresentedFrames)
                                                 : 0U;
                 lastGuestPresentedFrames = guestPresentedCount;
                 liveFps = static_cast<double>(delta) / sec;
+                const std::uint64_t rxDelta =
+                    (gsStats.bytesReceivedTotal >= lastGuestReceivedBytes)
+                        ? (gsStats.bytesReceivedTotal - lastGuestReceivedBytes)
+                        : 0U;
+                lastGuestReceivedBytes = gsStats.bytesReceivedTotal;
+                guestBitrateKbps = static_cast<std::uint32_t>((static_cast<double>(rxDelta) * 8.0) /
+                                                              (sec * 1000.0));
 
                 const core::PermissionFlags gFlags(
                     latestGuestPermissionsMask.load(std::memory_order_acquire));
@@ -1221,8 +1253,13 @@ int runUnifiedApp(session::ApplicationController& controller, const core::CliOpt
             uiEntry.expiresAtUs = req.expiresAtUs;
             {
                 std::lock_guard<std::mutex> lock(sync->mutex);
-                if (sync->cancelled) {
+                if (sync->cancelled ||
+                    (req.stopFlag != nullptr && req.stopFlag->load(std::memory_order_acquire))) {
                     rej.rejectReason = "Host is offline";
+                    return rej;
+                }
+                if (sync->pending.has_value()) {
+                    rej.rejectReason = "Another incoming connection approval is already pending";
                     return rej;
                 }
                 sync->pending = std::move(uiEntry);
@@ -1242,14 +1279,32 @@ int runUnifiedApp(session::ApplicationController& controller, const core::CliOpt
                 std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
 
             std::unique_lock<std::mutex> lock(sync->mutex);
-            const bool completed = sync->cv.wait_until(lock, deadline, [&]() {
-                return sync->cancelled || (sync->resolved && sync->resolvedId == req.requestId);
-            });
-            sync->pending.reset();
+            bool completed = false;
+            while (!completed) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    break;
+                }
+                if (req.stopFlag != nullptr && req.stopFlag->load(std::memory_order_acquire)) {
+                    break;
+                }
+                const auto step = std::min(deadline, now + std::chrono::milliseconds(100));
+                completed = sync->cv.wait_until(lock, step, [&]() {
+                    return sync->cancelled ||
+                           (sync->resolved && sync->resolvedId == req.requestId) ||
+                           (req.stopFlag != nullptr &&
+                            req.stopFlag->load(std::memory_order_acquire));
+                });
+            }
+            if (sync->pending.has_value() && sync->pending->requestId == req.requestId) {
+                sync->pending.reset();
+            }
             coordinator.snapshotDirty.store(true, std::memory_order_release);
-            if (!completed || sync->cancelled) {
-                rej.rejectReason =
-                    sync->cancelled ? "Host went offline" : "Approval prompt timed out";
+            const bool hostStopped =
+                (req.stopFlag != nullptr && req.stopFlag->load(std::memory_order_acquire));
+            if (!completed || sync->cancelled || hostStopped) {
+                rej.rejectReason = (sync->cancelled || hostStopped) ? "Host went offline"
+                                                                    : "Approval prompt timed out";
                 return rej;
             }
             return sync->decision;
