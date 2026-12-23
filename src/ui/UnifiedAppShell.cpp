@@ -1468,11 +1468,40 @@ struct UnifiedAppShell::Impl {
         }
 
         ImGui::Spacing();
+        ImGui::TextDisabled("Guest Presentation Scaling Mode");
+        const char* scaleModes[] = {
+            "1:1 Native Pixel (Zero Blur)",
+            "Integer Scaling (2x / 3x Crisp)",
+            "Lanczos-2 High-Quality Scaling",
+            "Bilinear Aspect Fit",
+        };
+        int scaleIdx = std::clamp<int>(static_cast<int>(draftConfig.guest.scalingMode), 0, 3);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::Combo("##GuestScalingMode", &scaleIdx, scaleModes, 4)) {
+            draftConfig.guest.scalingMode = static_cast<std::uint8_t>(scaleIdx);
+            draftConfig.quality.requireNative1to1 = (scaleIdx == 0);
+        }
+
+        ImGui::Spacing();
+        ImGui::TextDisabled("Guest Frame Pacing");
+        const char* pacingModes[] = {
+            "Immediate / VRR Tearing (Lowest Latency)",
+            "Smooth Fixed-Refresh Pacer",
+        };
+        int pacingIdx = std::clamp<int>(static_cast<int>(draftConfig.guest.framePacingMode), 0, 1);
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::Combo("##GuestFramePacing", &pacingIdx, pacingModes, 2)) {
+            draftConfig.guest.framePacingMode = static_cast<std::uint8_t>(pacingIdx);
+        }
+
+        ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
 
         ImGui::Checkbox("Native 1:1 Pixel Mapping", &draftConfig.quality.requireNative1to1);
         ImGui::Checkbox("Allow VRR / Immediate Tearing", &draftConfig.quality.allowTearingVrr);
+        ImGui::Checkbox("GPU Hardware Cursor Overlay (HDR10 / FSE)",
+                        &draftConfig.guest.enableGpuCursorOverlay);
         ImGui::Checkbox("Prefer Lossless Raw PCM Audio", &draftConfig.quality.preferLosslessAudio);
         ImGui::Checkbox("Prefer Direct LAN (Zero Server)", &draftConfig.network.preferLanDirect);
         ImGui::Checkbox("Allow Trusted Guests Unattended",

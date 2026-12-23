@@ -215,9 +215,12 @@ struct GuestStreamViewport::Impl {
                                static_cast<int>(viewportDisplayModeName(currentMode).size()),
                                viewportDisplayModeName(currentMode).data());
             if (!hudInfo.codecSummary.empty()) {
-                ImGui::Text("%s  |  %.1f FPS  |  %.2f ms RTT  |  %u kbps",
-                            hudInfo.codecSummary.c_str(), hudInfo.fps, hudInfo.rttMs,
-                            hudInfo.bitrateKbps);
+                const auto rStats = renderer ? renderer->stats() : media::RendererStats{};
+                const auto scaleLbl = media::videoScalingModeName(rStats.activeScalingMode);
+                ImGui::Text("%s  |  %.1f FPS (jitter %.2f ms)  |  %.2f ms RTT  |  %u kbps  |  %.*s",
+                            hudInfo.codecSummary.c_str(), hudInfo.fps, rStats.frameTimeJitterMs,
+                            hudInfo.rttMs, hudInfo.bitrateKbps, static_cast<int>(scaleLbl.size()),
+                            scaleLbl.data());
             }
             if (!hudInfo.permissionsSummary.empty()) {
                 ImGui::TextDisabled("Permissions: %s", hudInfo.permissionsSummary.c_str());
@@ -396,6 +399,9 @@ void GuestStreamViewport::setRemoteCursorShape(const core::CursorShapeData& shap
             static_cast<std::size_t>(shape.width) * static_cast<std::size_t>(shape.height) * 4U) {
         return;
     }
+    if (impl_->renderer) {
+        impl_->renderer->updateCursorShape(shape);
+    }
     if (shape.shapeHash == impl_->activeRemoteCursorHash) {
         return;
     }
@@ -512,6 +518,9 @@ core::Status GuestStreamViewport::initialize(const GuestViewportConfig& config,
     rendCfg.viewportHeight = static_cast<std::uint32_t>(std::max(1, pixH));
     rendCfg.allowTearingVrr = config.allowTearingVrr;
     rendCfg.requireNative1to1 = config.requireNative1to1;
+    rendCfg.scalingMode = config.scalingMode;
+    rendCfg.framePacingMode = config.framePacingMode;
+    rendCfg.enableGpuCursorOverlay = config.enableGpuCursorOverlay;
     rendCfg.enableHdr10 = config.enableHdr10;
     rendCfg.prefer10BitOutput = config.prefer10BitOutput;
 
@@ -970,6 +979,25 @@ bool GuestStreamViewport::pumpEvents() {
 void GuestStreamViewport::shutdown() noexcept {
     if (impl_) {
         impl_->teardown();
+    }
+}
+
+void GuestStreamViewport::setScalingMode(media::VideoScalingMode mode) noexcept {
+    if (impl_) {
+        impl_->config.scalingMode = mode;
+        if (impl_->renderer) {
+            impl_->renderer->setScalingMode(mode);
+        }
+    }
+}
+
+void GuestStreamViewport::setFramePacingMode(media::FramePacingMode mode,
+                                             double targetRefreshHz) noexcept {
+    if (impl_) {
+        impl_->config.framePacingMode = mode;
+        if (impl_->renderer) {
+            impl_->renderer->setFramePacingMode(mode, targetRefreshHz);
+        }
     }
 }
 

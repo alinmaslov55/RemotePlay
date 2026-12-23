@@ -51,6 +51,9 @@ if(WIN32)
             "CscTo420.hlsl|cs_5_0|CS_RgbToSemiPlanar420|g_csRgbToSemiPlanar420_Scaled|CscTo420_Scaled_cs.h|RP_CSC_ENABLE_SCALING=1"
             "PresentFullscreenVS.hlsl|vs_5_0|VS_Fullscreen|g_vsPresentFullscreen|PresentFullscreen_vs.h"
             "PresentYuvToRgbPS.hlsl|ps_5_0|PS_YuvToRgb|g_psPresentYuvToRgb|PresentYuvToRgb_ps.h"
+            "PresentYuvToRgbPS.hlsl|ps_5_0|PS_YuvToRgb|g_psPresentYuvToRgbLanczos|PresentYuvToRgb_Lanczos_ps.h|RP_PRESENT_LANCZOS=1"
+            "PresentCursor.hlsl|vs_5_0|VS_CursorSprite|g_vsPresentCursor|PresentCursor_vs.h"
+            "PresentCursor.hlsl|ps_5_0|PS_CursorSprite|g_psPresentCursor|PresentCursor_ps.h"
     )
     set(RP_MEDIA_EXTRA_INCLUDE_DIRS "${RP_GENERATED_SHADER_DIR}")
 endif()

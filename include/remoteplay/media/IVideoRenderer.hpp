@@ -6,14 +6,47 @@
 
 #include <cstdint>
 #include <functional>
+#include <string_view>
 
 namespace remoteplay::media {
+
+/// Guest presentation scaling algorithm.
+enum class VideoScalingMode : std::uint8_t {
+    Native1to1 = 0,   ///< DPI-aware 1:1 physical pixels, exact Load() texel fetch (0 blur)
+    IntegerScale = 1, ///< Largest centered integer multiple (1x/2x/3x), exact nearest Load()
+    Lanczos = 2,      ///< High-quality 4x4 Lanczos-2 shader with anti-ringing clamp
+    BilinearFit = 3,  ///< Aspect-preserving hardware bilinear fit
+};
+
+[[nodiscard]] constexpr std::string_view videoScalingModeName(VideoScalingMode m) noexcept {
+    switch (m) {
+    case VideoScalingMode::Native1to1:
+        return "1:1 Native";
+    case VideoScalingMode::IntegerScale:
+        return "Integer";
+    case VideoScalingMode::Lanczos:
+        return "Lanczos-2";
+    case VideoScalingMode::BilinearFit:
+        return "Bilinear";
+    }
+    return "1:1 Native";
+}
+
+/// Guest presentation cadence strategy.
+enum class FramePacingMode : std::uint8_t {
+    ImmediateVrr = 0,       ///< Immediate DXGI_PRESENT_ALLOW_TEARING / G-Sync / FreeSync
+    SmoothFixedRefresh = 1, ///< High-res waitable-timer pacing for fixed-refresh displays
+};
 
 struct VideoRendererConfig {
     std::uint32_t viewportWidth{1920};
     std::uint32_t viewportHeight{1080};
     bool allowTearingVrr{true};
     bool requireNative1to1{true};
+    VideoScalingMode scalingMode{VideoScalingMode::Native1to1};
+    FramePacingMode framePacingMode{FramePacingMode::ImmediateVrr};
+    double targetRefreshHz{0.0}; ///< 0.0 = auto-detect from stream / display
+    bool enableGpuCursorOverlay{true};
     bool enableHdr10{false};
     bool prefer10BitOutput{true};
     bool useFloat16Backbuffer{false};
@@ -42,8 +75,14 @@ using OverlayRenderCallback = std::function<void(const OverlayRenderTarget&)>;
 struct RendererStats {
     double lastPresentSubmitMs{0.0};
     double lastGpuShaderMs{0.0};
+    double lastFrameIntervalMs{0.0};
+    double frameTimeJitterMs{0.0};
     std::uint64_t presentedFrames{0};
     std::uint64_t resizeCount{0};
+    VideoScalingMode activeScalingMode{VideoScalingMode::Native1to1};
+    FramePacingMode activeFramePacingMode{FramePacingMode::ImmediateVrr};
+    bool exactPixelBypassActive{false};
+    bool gpuCursorRendered{false};
     bool tearingActive{false};
     bool hdr10Active{false};
     bool exclusiveFullscreenActive{false};
@@ -87,6 +126,23 @@ public:
     }
 
     virtual void updateCursor(const core::CursorMetadata& cursor) noexcept = 0;
+
+    /// Uploads a Host-captured BGRA32 cursor sprite into VRAM (deduplicated by shapeHash) for
+    /// instant same-pass GPU hardware cursor overlay rendering.
+    virtual void updateCursorShape(const core::CursorShapeData& shape) noexcept {
+        (void)shape;
+    }
+
+    /// Live-switches scaling mode (1:1 Native / Integer / Lanczos-2 / Bilinear) with zero drop.
+    virtual void setScalingMode(VideoScalingMode mode) noexcept {
+        (void)mode;
+    }
+
+    /// Live-switches frame pacing mode (Immediate VRR vs Smooth Fixed-Refresh).
+    virtual void setFramePacingMode(FramePacingMode mode, double targetRefreshHz = 0.0) noexcept {
+        (void)mode;
+        (void)targetRefreshHz;
+    }
 
     /// Registers an optional overlay callback rendered into the active backbuffer before flip.
     virtual void setOverlayCallback(OverlayRenderCallback callback) {

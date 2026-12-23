@@ -234,6 +234,9 @@ std::atomic<std::uint64_t> g_tempFileCounter{0};
         {"audioExclusiveMode", c.guest.audioExclusiveMode},
         {"autoMouseModeSwitch", c.guest.autoMouseModeSwitch},
         {"grabSystemShortcuts", c.guest.grabSystemShortcuts},
+        {"scalingMode", c.guest.scalingMode},
+        {"framePacingMode", c.guest.framePacingMode},
+        {"enableGpuCursorOverlay", c.guest.enableGpuCursorOverlay},
         {"inputReleaseChord", c.guest.inputReleaseChord},
     };
 
@@ -353,6 +356,10 @@ std::atomic<std::uint64_t> g_tempFileCounter{0};
         c.guest.showTelemetryHud = g.value("showTelemetryHud", c.guest.showTelemetryHud);
         c.guest.enableAudioPlayback = g.value("enableAudioPlayback", c.guest.enableAudioPlayback);
         c.guest.audioExclusiveMode = g.value("audioExclusiveMode", c.guest.audioExclusiveMode);
+        c.guest.scalingMode = g.value("scalingMode", c.guest.scalingMode);
+        c.guest.framePacingMode = g.value("framePacingMode", c.guest.framePacingMode);
+        c.guest.enableGpuCursorOverlay =
+            g.value("enableGpuCursorOverlay", c.guest.enableGpuCursorOverlay);
         c.guest.autoMouseModeSwitch = g.value("autoMouseModeSwitch", c.guest.autoMouseModeSwitch);
         c.guest.grabSystemShortcuts = g.value("grabSystemShortcuts", c.guest.grabSystemShortcuts);
         c.guest.inputReleaseChord = g.value("inputReleaseChord", c.guest.inputReleaseChord);

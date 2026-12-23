@@ -680,6 +680,11 @@ VideoRendererConfig buildGuestRendererConfig(const protocol::NegotiatedConfigCom
         commit.videoProfile.height > 0U ? commit.videoProfile.height : guestDisplay.height;
     cfg.allowTearingVrr = guestPolicy.allowTearingVrr;
     cfg.requireNative1to1 = guestPolicy.requireNative1to1;
+    cfg.scalingMode =
+        guestPolicy.requireNative1to1 ? VideoScalingMode::Native1to1 : VideoScalingMode::Lanczos;
+    cfg.framePacingMode = guestPolicy.allowTearingVrr ? FramePacingMode::ImmediateVrr
+                                                      : FramePacingMode::SmoothFixedRefresh;
+    cfg.targetRefreshHz = commit.videoProfile.refreshRateHz();
     cfg.enableHdr10 = commit.hdr10PassthroughActive && guestDisplay.colorSpace.hdr.enabled;
     cfg.prefer10BitOutput = cfg.enableHdr10 || (commit.videoProfile.colorSpace.bitDepth >= 10U);
     cfg.useFloat16Backbuffer = false;

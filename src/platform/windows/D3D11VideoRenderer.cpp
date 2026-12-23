@@ -1,10 +1,12 @@
 #include "remoteplay/core/Clock.hpp"
 #include "remoteplay/core/Logging.hpp"
+#include "remoteplay/media/FramePacer.hpp"
 #include "remoteplay/media/HdrSwapchainConfig.hpp"
 #include "remoteplay/media/VideoRendererFactory.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -15,7 +17,10 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include "PresentCursor_ps.h"
+#include "PresentCursor_vs.h"
 #include "PresentFullscreen_vs.h"
+#include "PresentYuvToRgb_Lanczos_ps.h"
 #include "PresentYuvToRgb_ps.h"
 // clang-format on
 
@@ -34,11 +39,31 @@ struct alignas(16) PresentParamsCb {
     std::uint32_t fullRange{1};
     std::uint32_t is10BitMsb{0};
     std::uint32_t toneMapHdrToSdr{0};
-    std::uint32_t usePointSampling{1};
+    std::uint32_t exactTexelFetch{1};
     float chromaCenter{128.0F / 255.0F};
     float maxLuminanceNits{1000.0F};
+    std::uint32_t integerScaleFactor{1};
+    std::uint32_t srcWidth{1920};
+    std::uint32_t srcHeight{1080};
+    float viewportOriginX{0.0F};
+    float viewportOriginY{0.0F};
+    float pad0{0.0F};
+    float pad1{0.0F};
+    float pad2{0.0F};
 };
-static_assert(sizeof(PresentParamsCb) == 32, "PresentParamsCb must be 16-byte aligned");
+static_assert(sizeof(PresentParamsCb) == 64, "PresentParamsCb must be 16-byte aligned (64 bytes)");
+
+struct alignas(16) CursorParamsCb {
+    float cursorX{0.0F};
+    float cursorY{0.0F};
+    float cursorW{0.0F};
+    float cursorH{0.0F};
+    float viewportW{1920.0F};
+    float viewportH{1080.0F};
+    std::uint32_t hdr10Active{0};
+    float sdrWhiteNits{203.0F};
+};
+static_assert(sizeof(CursorParamsCb) == 32, "CursorParamsCb must be 16-byte aligned (32 bytes)");
 
 struct CachedSrvEntry {
     ID3D11Texture2D* texturePtr{nullptr};
@@ -105,6 +130,9 @@ public:
         }
 
         config_ = config;
+        if (config_.scalingMode == VideoScalingMode::Native1to1 && !config_.requireNative1to1) {
+            config_.scalingMode = VideoScalingMode::BilinearFit;
+        }
         backbufferFormat_ = chooseBackbufferFormat(config_);
 
         if (auto scStatus = createFlipModelSwapChain(); !scStatus.has_value()) {
@@ -117,10 +145,16 @@ public:
         }
         createTimestampQueries();
 
+        framePacer_.reset();
+        framePacer_.setTargetRefreshHz(config_.targetRefreshHz > 0.0 ? config_.targetRefreshHz
+                                                                     : 120.0);
+
         initialized_ = true;
         stats_ = {};
         stats_.tearingActive = tearingActive_;
         stats_.hdr10Active = (activeColorMode_ == SwapchainColorMode::Hdr10Bt2020Pq);
+        stats_.activeScalingMode = config_.scalingMode;
+        stats_.activeFramePacingMode = config_.framePacingMode;
 
         RP_LOG_INFO(core::LogCategory::Render,
                     "Initialized D3D11 Flip-Model VideoRenderer ({}x{}, fmt={}, tearing={}, "
@@ -245,9 +279,38 @@ public:
                                   ? frame.colorSpace.hdr.maxLuminanceNits
                                   : 1000.0F;
 
+        // Compute viewport and exact scaling / bypass strategy (DEC-004)
+        std::uint32_t integerScaleK = 1U;
+        D3D11_VIEWPORT vp =
+            computeViewport(frame.surface.width, frame.surface.height, integerScaleK);
+        stats_.contentX = vp.TopLeftX;
+        stats_.contentY = vp.TopLeftY;
+        stats_.contentWidth = vp.Width;
+        stats_.contentHeight = vp.Height;
+        stats_.activeScalingMode = config_.scalingMode;
+        stats_.activeFramePacingMode = config_.framePacingMode;
+
         const bool isExact1to1 = (frame.surface.width == config_.viewportWidth &&
                                   frame.surface.height == config_.viewportHeight);
-        cb.usePointSampling = (isExact1to1 || config_.requireNative1to1) ? 1U : 0U;
+        const bool isExactCentered1to1 = (config_.scalingMode == VideoScalingMode::Native1to1 &&
+                                          frame.surface.width <= config_.viewportWidth &&
+                                          frame.surface.height <= config_.viewportHeight);
+        const bool isIntegerExact =
+            (config_.scalingMode == VideoScalingMode::IntegerScale && integerScaleK >= 1U &&
+             frame.surface.width * integerScaleK <= config_.viewportWidth &&
+             frame.surface.height * integerScaleK <= config_.viewportHeight);
+        const bool useExactTexelFetch = (isExact1to1 || isExactCentered1to1 || isIntegerExact);
+        const bool useLanczosShader =
+            (!useExactTexelFetch && config_.scalingMode == VideoScalingMode::Lanczos &&
+             pixelShaderLanczos_ != nullptr);
+
+        cb.exactTexelFetch = useExactTexelFetch ? 1U : 0U;
+        cb.integerScaleFactor = isIntegerExact ? integerScaleK : 1U;
+        cb.srcWidth = frame.surface.width;
+        cb.srcHeight = frame.surface.height;
+        cb.viewportOriginX = vp.TopLeftX;
+        cb.viewportOriginY = vp.TopLeftY;
+        stats_.exactPixelBypassActive = useExactTexelFetch;
 
         D3D11_MAPPED_SUBRESOURCE mappedCb{};
         if (FAILED(
@@ -257,13 +320,6 @@ public:
         }
         std::memcpy(mappedCb.pData, &cb, sizeof(cb));
         context_->Unmap(constantBuffer_.Get(), 0U);
-
-        // Compute viewport (exact 1:1 centered when native, or aspect-preserving fit)
-        D3D11_VIEWPORT vp = computeViewport(frame.surface.width, frame.surface.height);
-        stats_.contentX = vp.TopLeftX;
-        stats_.contentY = vp.TopLeftY;
-        stats_.contentWidth = vp.Width;
-        stats_.contentHeight = vp.Height;
 
         ID3D11RenderTargetView* rtv = backbufferRtv_.Get();
         context_->OMSetRenderTargets(1U, &rtv, nullptr);
@@ -287,7 +343,8 @@ public:
         context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
         context_->VSSetShader(vertexShader_.Get(), nullptr, 0U);
-        context_->PSSetShader(pixelShader_.Get(), nullptr, 0U);
+        context_->PSSetShader(useLanczosShader ? pixelShaderLanczos_.Get() : pixelShader_.Get(),
+                              nullptr, 0U);
         ID3D11Buffer* cbPtr = constantBuffer_.Get();
         context_->PSSetConstantBuffers(0U, 1U, &cbPtr);
 
@@ -311,6 +368,10 @@ public:
         constexpr std::array<ID3D11ShaderResourceView*, 2> kNullSrvs = {nullptr, nullptr};
         context_->PSSetShaderResources(0U, 2U, kNullSrvs.data());
 
+        // Same-pass GPU hardware cursor sprite overlay (zero compositor copies, HDR10 aware)
+        stats_.gpuCursorRendered =
+            drawGpuCursorSprite(frame.surface.width, frame.surface.height, vp, rtv);
+
         // Render Dear ImGui / HUD overlay directly into the bound backbuffer RTV (0 extra copies).
         if (hints.renderOverlayHud && overlayCallback_) {
             D3D11_VIEWPORT fullVp{};
@@ -332,6 +393,11 @@ public:
             overlayCallback_(target);
         }
 
+        // Optional high-resolution smooth fixed-refresh pacing (DEC-004)
+        if (config_.framePacingMode == FramePacingMode::SmoothFixedRefresh) {
+            (void)framePacer_.waitForNextSlot();
+        }
+
         // DXGI forbids DXGI_PRESENT_ALLOW_TEARING during Exclusive Fullscreen (SetFullscreenState).
         const bool useTearingFlip =
             (tearingActive_ && !exclusiveFullscreenActive_ && hints.allowTearing);
@@ -340,6 +406,7 @@ public:
 
         const HRESULT hrPresent = swapChain_->Present(syncInterval, presentFlags);
         const std::int64_t tEndUs = core::nowUs();
+        framePacer_.recordPresentTimestamp(tEndUs);
 
         if (FAILED(hrPresent)) {
             if (hrPresent == DXGI_ERROR_DEVICE_REMOVED || hrPresent == DXGI_ERROR_DEVICE_RESET) {
@@ -353,6 +420,8 @@ public:
         ++stats_.presentedFrames;
         stats_.blanked = false;
         stats_.lastPresentSubmitMs = static_cast<double>(tEndUs - tStartUs) / 1000.0;
+        stats_.lastFrameIntervalMs = framePacer_.lastFrameIntervalMs();
+        stats_.frameTimeJitterMs = framePacer_.frameTimeJitterMs();
         return {};
     }
 
@@ -433,6 +502,64 @@ public:
         latestCursor_ = cursor;
     }
 
+    void updateCursorShape(const core::CursorShapeData& shape) noexcept override {
+        if (!initialized_ || !device_ || shape.width == 0U || shape.height == 0U) {
+            return;
+        }
+        const std::size_t expectedBytes = static_cast<std::size_t>(shape.width) * shape.height * 4U;
+        if (shape.bgraPixels.size() < expectedBytes) {
+            return;
+        }
+        if (shape.shapeHash != 0U && shape.shapeHash == cursorShapeHash_ && cursorSrv_) {
+            cursorHotspotX_ = shape.hotspotX;
+            cursorHotspotY_ = shape.hotspotY;
+            return;
+        }
+
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = shape.width;
+        desc.Height = shape.height;
+        desc.MipLevels = 1U;
+        desc.ArraySize = 1U;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1U;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+        D3D11_SUBRESOURCE_DATA init{};
+        init.pSysMem = shape.bgraPixels.data();
+        init.SysMemPitch = shape.width * 4U;
+
+        ComPtr<ID3D11Texture2D> newTex;
+        ComPtr<ID3D11ShaderResourceView> newSrv;
+        if (SUCCEEDED(device_->CreateTexture2D(&desc, &init, &newTex)) &&
+            SUCCEEDED(device_->CreateShaderResourceView(newTex.Get(), nullptr, &newSrv))) {
+            cursorTex_ = std::move(newTex);
+            cursorSrv_ = std::move(newSrv);
+            cursorWidth_ = shape.width;
+            cursorHeight_ = shape.height;
+            cursorHotspotX_ = shape.hotspotX;
+            cursorHotspotY_ = shape.hotspotY;
+            cursorShapeHash_ = shape.shapeHash;
+        }
+    }
+
+    void setScalingMode(VideoScalingMode mode) noexcept override {
+        config_.scalingMode = mode;
+        config_.requireNative1to1 = (mode == VideoScalingMode::Native1to1);
+        stats_.activeScalingMode = mode;
+    }
+
+    void setFramePacingMode(FramePacingMode mode, double targetRefreshHz) noexcept override {
+        config_.framePacingMode = mode;
+        stats_.activeFramePacingMode = mode;
+        if (targetRefreshHz > 0.0) {
+            config_.targetRefreshHz = targetRefreshHz;
+            framePacer_.setTargetRefreshHz(targetRefreshHz);
+        }
+        framePacer_.reset();
+    }
+
     void setOverlayCallback(OverlayRenderCallback callback) override {
         overlayCallback_ = std::move(callback);
     }
@@ -467,14 +594,27 @@ public:
         }
 
         swapChain_.Reset();
+        cursorSrv_.Reset();
+        cursorTex_.Reset();
+        cursorBlendState_.Reset();
+        cursorCb_.Reset();
+        cursorPs_.Reset();
+        cursorVs_.Reset();
         rasterizerState_.Reset();
         linearSampler_.Reset();
         pointSampler_.Reset();
         constantBuffer_.Reset();
+        pixelShaderLanczos_.Reset();
         pixelShader_.Reset();
         vertexShader_.Reset();
         context_.Reset();
         device_.Reset();
+        framePacer_.reset();
+        cursorWidth_ = 0U;
+        cursorHeight_ = 0U;
+        cursorHotspotX_ = 0;
+        cursorHotspotY_ = 0;
+        cursorShapeHash_ = 0U;
 
         hwnd_ = nullptr;
         config_ = {};
@@ -621,6 +761,43 @@ private:
             return core::makeError(core::ErrorCode::RendererError,
                                    "CreatePixelShader(PresentYuvToRgb) failed");
         }
+        if (FAILED(device_->CreatePixelShader(g_psPresentYuvToRgbLanczos,
+                                              sizeof(g_psPresentYuvToRgbLanczos), nullptr,
+                                              &pixelShaderLanczos_))) {
+            return core::makeError(core::ErrorCode::RendererError,
+                                   "CreatePixelShader(PresentYuvToRgbLanczos) failed");
+        }
+        if (FAILED(device_->CreateVertexShader(g_vsPresentCursor, sizeof(g_vsPresentCursor),
+                                               nullptr, &cursorVs_)) ||
+            FAILED(device_->CreatePixelShader(g_psPresentCursor, sizeof(g_psPresentCursor), nullptr,
+                                              &cursorPs_))) {
+            return core::makeError(core::ErrorCode::RendererError,
+                                   "CreateShader(PresentCursor) failed");
+        }
+
+        D3D11_BUFFER_DESC cursorCbDesc{};
+        cursorCbDesc.ByteWidth = sizeof(CursorParamsCb);
+        cursorCbDesc.Usage = D3D11_USAGE_DYNAMIC;
+        cursorCbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cursorCbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(device_->CreateBuffer(&cursorCbDesc, nullptr, &cursorCb_))) {
+            return core::makeError(core::ErrorCode::RendererError,
+                                   "CreateBuffer(CursorParamsCb) failed");
+        }
+
+        D3D11_BLEND_DESC blendDesc{};
+        blendDesc.RenderTarget[0].BlendEnable = TRUE;
+        blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        blendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(device_->CreateBlendState(&blendDesc, &cursorBlendState_))) {
+            return core::makeError(core::ErrorCode::RendererError,
+                                   "CreateBlendState(cursor) failed");
+        }
 
         D3D11_BUFFER_DESC cbDesc{};
         cbDesc.ByteWidth = sizeof(PresentParamsCb);
@@ -701,15 +878,82 @@ private:
         }
     }
 
-    [[nodiscard]] D3D11_VIEWPORT computeViewport(std::uint32_t srcW,
-                                                 std::uint32_t srcH) const noexcept {
+    [[nodiscard]] bool drawGpuCursorSprite(std::uint32_t srcW, std::uint32_t srcH,
+                                           const D3D11_VIEWPORT& contentVp,
+                                           ID3D11RenderTargetView* rtv) noexcept {
+        if (!config_.enableGpuCursorOverlay || !latestCursor_.visible || !cursorSrv_ ||
+            !cursorVs_ || !cursorPs_ || !cursorCb_ || !cursorBlendState_ || cursorWidth_ == 0U ||
+            cursorHeight_ == 0U || srcW == 0U || srcH == 0U) {
+            return false;
+        }
+
+        const float scaleX = contentVp.Width / static_cast<float>(srcW);
+        const float scaleY = contentVp.Height / static_cast<float>(srcH);
+        const std::int32_t hotX =
+            (latestCursor_.hotspotX != 0) ? latestCursor_.hotspotX : cursorHotspotX_;
+        const std::int32_t hotY =
+            (latestCursor_.hotspotY != 0) ? latestCursor_.hotspotY : cursorHotspotY_;
+
+        CursorParamsCb ccb{};
+        ccb.cursorX = contentVp.TopLeftX + (static_cast<float>(latestCursor_.x - hotX) * scaleX);
+        ccb.cursorY = contentVp.TopLeftY + (static_cast<float>(latestCursor_.y - hotY) * scaleY);
+        ccb.cursorW = static_cast<float>(cursorWidth_) * scaleX;
+        ccb.cursorH = static_cast<float>(cursorHeight_) * scaleY;
+        ccb.viewportW = static_cast<float>(config_.viewportWidth);
+        ccb.viewportH = static_cast<float>(config_.viewportHeight);
+        ccb.hdr10Active = stats_.hdr10Active ? 1U : 0U;
+        ccb.sdrWhiteNits = 203.0F;
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context_->Map(cursorCb_.Get(), 0U, D3D11_MAP_WRITE_DISCARD, 0U, &mapped))) {
+            return false;
+        }
+        std::memcpy(mapped.pData, &ccb, sizeof(ccb));
+        context_->Unmap(cursorCb_.Get(), 0U);
+
+        D3D11_VIEWPORT fullVp{};
+        fullVp.Width = static_cast<float>(config_.viewportWidth);
+        fullVp.Height = static_cast<float>(config_.viewportHeight);
+        fullVp.MaxDepth = 1.0F;
+        context_->RSSetViewports(1U, &fullVp);
+        context_->OMSetRenderTargets(1U, &rtv, nullptr);
+        constexpr float kBlendFactor[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+        context_->OMSetBlendState(cursorBlendState_.Get(), kBlendFactor, 0xFFFFFFFFU);
+        context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+
+        ID3D11Buffer* ccbPtr = cursorCb_.Get();
+        context_->VSSetShader(cursorVs_.Get(), nullptr, 0U);
+        context_->VSSetConstantBuffers(0U, 1U, &ccbPtr);
+        context_->PSSetShader(cursorPs_.Get(), nullptr, 0U);
+        context_->PSSetConstantBuffers(0U, 1U, &ccbPtr);
+
+        ID3D11ShaderResourceView* srvPtr = cursorSrv_.Get();
+        context_->PSSetShaderResources(0U, 1U, &srvPtr);
+        ID3D11SamplerState* sampPtr =
+            (std::fabs(scaleX - 1.0F) < 0.01F && std::fabs(scaleY - 1.0F) < 0.01F)
+                ? pointSampler_.Get()
+                : linearSampler_.Get();
+        context_->PSSetSamplers(0U, 1U, &sampPtr);
+
+        context_->Draw(4U, 0U);
+
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        context_->PSSetShaderResources(0U, 1U, &nullSrv);
+        context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFU);
+        return true;
+    }
+
+    [[nodiscard]] D3D11_VIEWPORT computeViewport(std::uint32_t srcW, std::uint32_t srcH,
+                                                 std::uint32_t& outIntegerK) const noexcept {
         D3D11_VIEWPORT vp{};
         vp.MinDepth = 0.0F;
         vp.MaxDepth = 1.0F;
+        outIntegerK = 1U;
 
         const float dstW = static_cast<float>(config_.viewportWidth);
         const float dstH = static_cast<float>(config_.viewportHeight);
-        if (srcW == config_.viewportWidth && srcH == config_.viewportHeight) {
+        if (srcW == 0U || srcH == 0U ||
+            (srcW == config_.viewportWidth && srcH == config_.viewportHeight)) {
             vp.TopLeftX = 0.0F;
             vp.TopLeftY = 0.0F;
             vp.Width = dstW;
@@ -717,7 +961,7 @@ private:
             return vp;
         }
 
-        if (config_.requireNative1to1 && srcW <= config_.viewportWidth &&
+        if (config_.scalingMode == VideoScalingMode::Native1to1 && srcW <= config_.viewportWidth &&
             srcH <= config_.viewportHeight) {
             vp.Width = static_cast<float>(srcW);
             vp.Height = static_cast<float>(srcH);
@@ -726,17 +970,31 @@ private:
             return vp;
         }
 
+        if (config_.scalingMode == VideoScalingMode::IntegerScale &&
+            srcW <= config_.viewportWidth && srcH <= config_.viewportHeight) {
+            const std::uint32_t kx = config_.viewportWidth / srcW;
+            const std::uint32_t ky = config_.viewportHeight / srcH;
+            outIntegerK = std::max(1U, std::min(kx, ky));
+            const std::uint32_t scaledW = srcW * outIntegerK;
+            const std::uint32_t scaledH = srcH * outIntegerK;
+            vp.Width = static_cast<float>(scaledW);
+            vp.Height = static_cast<float>(scaledH);
+            vp.TopLeftX = static_cast<float>((config_.viewportWidth - scaledW) / 2U);
+            vp.TopLeftY = static_cast<float>((config_.viewportHeight - scaledH) / 2U);
+            return vp;
+        }
+
         const float srcAspect = static_cast<float>(srcW) / static_cast<float>(srcH);
         const float dstAspect = dstW / dstH;
         if (srcAspect > dstAspect) {
             vp.Width = dstW;
-            vp.Height = dstW / srcAspect;
+            vp.Height = std::round(dstW / srcAspect);
             vp.TopLeftX = 0.0F;
-            vp.TopLeftY = (dstH - vp.Height) * 0.5F;
+            vp.TopLeftY = std::floor((dstH - vp.Height) * 0.5F);
         } else {
             vp.Height = dstH;
-            vp.Width = dstH * srcAspect;
-            vp.TopLeftX = (dstW - vp.Width) * 0.5F;
+            vp.Width = std::round(dstH * srcAspect);
+            vp.TopLeftX = std::floor((dstW - vp.Width) * 0.5F);
             vp.TopLeftY = 0.0F;
         }
         return vp;
@@ -858,10 +1116,25 @@ private:
 
     ComPtr<ID3D11VertexShader> vertexShader_{};
     ComPtr<ID3D11PixelShader> pixelShader_{};
+    ComPtr<ID3D11PixelShader> pixelShaderLanczos_{};
     ComPtr<ID3D11Buffer> constantBuffer_{};
     ComPtr<ID3D11SamplerState> pointSampler_{};
     ComPtr<ID3D11SamplerState> linearSampler_{};
     ComPtr<ID3D11RasterizerState> rasterizerState_{};
+
+    ComPtr<ID3D11VertexShader> cursorVs_{};
+    ComPtr<ID3D11PixelShader> cursorPs_{};
+    ComPtr<ID3D11Buffer> cursorCb_{};
+    ComPtr<ID3D11BlendState> cursorBlendState_{};
+    ComPtr<ID3D11Texture2D> cursorTex_{};
+    ComPtr<ID3D11ShaderResourceView> cursorSrv_{};
+    std::uint32_t cursorWidth_{0U};
+    std::uint32_t cursorHeight_{0U};
+    std::int32_t cursorHotspotX_{0};
+    std::int32_t cursorHotspotY_{0};
+    std::uint64_t cursorShapeHash_{0U};
+
+    FramePacer framePacer_{};
 
     VideoRendererConfig config_{};
     DXGI_FORMAT backbufferFormat_{DXGI_FORMAT_R10G10B10A2_UNORM};

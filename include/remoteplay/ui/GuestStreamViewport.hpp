@@ -74,6 +74,9 @@ struct GuestViewportConfig {
     bool showHudInitially{true};
     bool allowTearingVrr{true};
     bool requireNative1to1{true};
+    media::VideoScalingMode scalingMode{media::VideoScalingMode::Native1to1};
+    media::FramePacingMode framePacingMode{media::FramePacingMode::ImmediateVrr};
+    bool enableGpuCursorOverlay{true};
     bool enableHdr10{false};
     bool prefer10BitOutput{true};
     bool startHidden{false};
@@ -152,6 +155,9 @@ public:
 
     /// Dynamically updates swapchain dimensions smoothly without dropping the active session.
     [[nodiscard]] core::Status resize(std::uint32_t width, std::uint32_t height);
+
+    void setScalingMode(media::VideoScalingMode mode) noexcept;
+    void setFramePacingMode(media::FramePacingMode mode, double targetRefreshHz = 0.0) noexcept;
 
     /// Locks or unlocks SDL3 relative mouse + mouse/keyboard grab.
     void setCursorLocked(bool locked) noexcept;

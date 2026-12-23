@@ -42,6 +42,9 @@ struct GuestConfig {
     bool audioExclusiveMode{false};
     bool autoMouseModeSwitch{true};
     bool grabSystemShortcuts{true};
+    std::uint8_t scalingMode{0U};     ///< 0=Native1to1, 1=IntegerScale, 2=Lanczos, 3=BilinearFit
+    std::uint8_t framePacingMode{0U}; ///< 0=ImmediateVrr, 1=SmoothFixedRefresh
+    bool enableGpuCursorOverlay{true};
     std::string inputReleaseChord{"Ctrl+Alt+Shift+G"};
 
     [[nodiscard]] bool operator==(const GuestConfig&) const = default;

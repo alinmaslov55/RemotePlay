@@ -540,6 +540,11 @@ struct LiveUiCoordinator {
         vpCfg.startHidden = true;
         vpCfg.allowTearingVrr = controller.appConfig().quality.allowTearingVrr;
         vpCfg.requireNative1to1 = controller.appConfig().quality.requireNative1to1;
+        vpCfg.scalingMode = static_cast<media::VideoScalingMode>(
+            std::min<std::uint8_t>(controller.appConfig().guest.scalingMode, 3U));
+        vpCfg.framePacingMode = static_cast<media::FramePacingMode>(
+            std::min<std::uint8_t>(controller.appConfig().guest.framePacingMode, 1U));
+        vpCfg.enableGpuCursorOverlay = controller.appConfig().guest.enableGpuCursorOverlay;
         vpCfg.enableHdr10 = controller.appConfig().video.colorSpace.hdr.enabled;
         vpCfg.prefer10BitOutput = (controller.appConfig().video.colorSpace.bitDepth >= 10U);
         vpCfg.showHudInitially = controller.appConfig().guest.showTelemetryHud;
